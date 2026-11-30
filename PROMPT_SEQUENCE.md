@@ -25,3 +25,25 @@ Run each phase in a **new** Cursor Grok Agent chat. Complete all acceptance crit
 | [`prompts/18_OPTIONAL_TUTOR_GRAPH.md`](prompts/18_OPTIONAL_TUTOR_GRAPH.md) | OPTIONAL: adaptive tutoring, quizzes and concept graph |
 
 Use `START_HERE_IN_CURSOR.md` first. Source-of-truth technical specifications: `docs/00_MASTER_DESIGN.md` through `docs/11_SOURCES.md`.
+
+## Session prompts
+
+Run each session in a **new** agent session, in order, after the previous one is merged to `main`.
+
+| File | Deliverable |
+| --- | --- |
+| [`prompts/19_SESSION_LESSON_HISTORY.md`](prompts/19_SESSION_LESSON_HISTORY.md) | Session 1 — Durable lessons, My Library, and Recent Learning |
+| [`prompts/20_SESSION_CHAT_MEMORY.md`](prompts/20_SESSION_CHAT_MEMORY.md) | Session 2 — Stored chat history and follow-up memory |
+| [`prompts/21_SESSION_RERANK_DECISION.md`](prompts/21_SESSION_RERANK_DECISION.md) | Session 3 — Index both origins, rerank inside each lane, then decide |
+| [`prompts/22_SESSION_REVIEWER_AGENT.md`](prompts/22_SESSION_REVIEWER_AGENT.md) | Session 4 — Reviewer agent for the drafted answer |
+| [`prompts/23_SESSION_LLM_JUDGE.md`](prompts/23_SESSION_LLM_JUDGE.md) | Session 5 — LLM-as-judge scores, offline first |
+| [`prompts/24_SESSION_PRODUCTION_FIT.md`](prompts/24_SESSION_PRODUCTION_FIT.md) | Session 6 — Production fit for history, chat, cache, and both evidence origins |
+| [`prompts/25_SESSION_LEARNER_CONTROLS.md`](prompts/25_SESSION_LEARNER_CONTROLS.md) | Session 7 — Learner controls |
+| [`prompts/26_SESSION_VERIFY_AND_SHIP.md`](prompts/26_SESSION_VERIFY_AND_SHIP.md) | Session 8 — Verify live and ship session 7 |
+| [`prompts/27_SESSION_GEMINI_ROUTE_AUTH.md`](prompts/27_SESSION_GEMINI_ROUTE_AUTH.md) | Session 9 — Lock the Gemini routes behind a session |
+| [`prompts/28_SESSION_COST_LEDGER.md`](prompts/28_SESSION_COST_LEDGER.md) | Session 10 — One cost ledger with real model prices |
+| [`prompts/29_SESSION_METERED_MODELS.md`](prompts/29_SESSION_METERED_MODELS.md) | Session 11 — Meter every backend LLM and embedding call |
+| [`prompts/30_SESSION_BUDGET_PRECHECK.md`](prompts/30_SESSION_BUDGET_PRECHECK.md) | Session 12 — Stop a call before it can pass the budget |
+| [`prompts/31_SESSION_WEB_USAGE.md`](prompts/31_SESSION_WEB_USAGE.md) | Session 13 — Meter and budget the web app's Gemini and Tavily calls (needs session 9) |
+| [`prompts/32_SESSION_USAGE_DASHBOARD_TRACES.md`](prompts/32_SESSION_USAGE_DASHBOARD_TRACES.md) | Session 14 — Usage breakdown, cost per lesson, and LLM traces |
+| [`prompts/33_SESSION_COST_RECONCILE_AND_VERIFY.md`](prompts/33_SESSION_COST_RECONCILE_AND_VERIFY.md) | Session 15 — Check estimates against real bills, and verify live |
