@@ -8,7 +8,6 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.observability.cost import estimate_provider_cost
 from app.db.models import Chapter, ProviderRun, Summary
 
 
@@ -73,51 +72,10 @@ class ChapterRepository:
 
 
 class ProviderRunRepository:
+    """Read-only lookups. Write rows only through `UsageLedger.record`."""
+
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
-
-    async def create(
-        self,
-        *,
-        workspace_id: uuid.UUID,
-        provider: str,
-        model: str,
-        operation: str,
-        request_hash: str,
-        prompt_version: str,
-        token_in: int | None,
-        token_out: int | None,
-        latency_ms: int | None,
-        status: str,
-        metadata_json: dict[str, Any] | None = None,
-    ) -> ProviderRun:
-        estimate = estimate_provider_cost(
-            provider=provider,
-            model=model,
-            token_in=token_in,
-            token_out=token_out,
-        )
-        meta = dict(metadata_json or {})
-        meta.setdefault("cost_estimate_version", estimate.estimate_version)
-        meta.setdefault("cost_is_estimate", True)
-        meta.setdefault("cost_disclaimer", estimate.disclaimer)
-        row = ProviderRun(
-            workspace_id=workspace_id,
-            provider=provider,
-            model=model,
-            operation=operation,
-            request_hash=request_hash,
-            prompt_version=prompt_version,
-            token_in=token_in,
-            token_out=token_out,
-            cost_estimate_usd=estimate.estimate_usd,
-            latency_ms=latency_ms,
-            status=status,
-            metadata_json=meta,
-        )
-        self._session.add(row)
-        await self._session.flush()
-        return row
 
     async def find_by_request_hash(
         self,

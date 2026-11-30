@@ -1,0 +1,45 @@
+{
+  "version": "2026-11-30",
+  "currency": "USD",
+  "token_models": [
+    {"provider": "fake", "model": "fake-chat-v1", "input_per_mtok": 0.0, "output_per_mtok": 0.0,
+     "cached_input_per_mtok": null, "thinking_per_mtok": null,
+     "source_url": null, "verified_on": null,
+     "notes": "Offline fake provider. Always free."},
+    {"provider": "fake", "model": "fake-embed-v1", "input_per_mtok": 0.0, "output_per_mtok": 0.0,
+     "cached_input_per_mtok": null, "thinking_per_mtok": null,
+     "source_url": null, "verified_on": null,
+     "notes": "Offline fake provider. Always free."},
+
+    {"provider": "openai", "model": "gpt-4o-mini", "input_per_mtok": 0.15, "output_per_mtok": 0.60,
+     "cached_input_per_mtok": 0.075, "thinking_per_mtok": null,
+     "source_url": "https://developers.openai.com/api/docs/pricing", "verified_on": "2026-11-30",
+     "notes": "Standard tier."},
+    {"provider": "openai", "model": "gpt-4o", "input_per_mtok": 2.50, "output_per_mtok": 10.00,
+     "cached_input_per_mtok": 1.25, "thinking_per_mtok": null,
+     "source_url": "https://developers.openai.com/api/docs/pricing", "verified_on": "2026-11-30",
+     "notes": "Standard tier."},
+    {"provider": "openai", "model": "text-embedding-3-small", "input_per_mtok": 0.02, "output_per_mtok": 0.0,
+     "cached_input_per_mtok": null, "thinking_per_mtok": null,
+     "source_url": "https://developers.openai.com/api/docs/pricing", "verified_on": "2026-11-30",
+     "notes": "Embedding model: the page lists an input price only. Embeddings produce no output tokens."},
+    {"provider": "openai", "model": "text-embedding-3-large", "input_per_mtok": 0.13, "output_per_mtok": 0.0,
+     "cached_input_per_mtok": null, "thinking_per_mtok": null,
+     "source_url": "https://developers.openai.com/api/docs/pricing", "verified_on": "2026-11-30",
+     "notes": "Embedding model: the page lists an input price only. Embeddings produce no output tokens."},
+
+    {"provider": "deepseek", "model": "deepseek-flash", "input_per_mtok": 0.3, "output_per_mtok": 1.2,
+     "cached_input_per_mtok": 0.006, "thinking_per_mtok": null,
+     "source_url": "https://api-docs.deepseek.com/quick_start/pricing", "verified_on": "2026-11-30",
+     "notes": "Peak-hour rates (off-peak is half). Input is the cache-miss rate; cached input is the cache-hit rate."},
+    {"provider": "deepseek", "model": "deepseek-v4-pro", "input_per_mtok": 1.32, "output_per_mtok": 3.96,
+     "cached_input_per_mtok": 0.044, "thinking_per_mtok": null,
+     "source_url": "https://api-docs.deepseek.com/quick_start/pricing", "verified_on": "2026-11-30",
+     "notes": "Peak-hour rates (off-peak is half). Input is the cache-miss rate; cached input is the cache-hit rate."}
+  ],
+  "per_request": [
+    {"provider": "tavily", "operation": "search_basic", "usd_per_request": 0.008,
+     "source_url": "https://docs.tavily.com/documentation/api-credits", "verified_on": "2026-11-30",
+     "notes": "Basic search costs 1 API credit; pay-as-you-go is $0.008 per credit."}
+  ]
+}

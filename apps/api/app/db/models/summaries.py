@@ -6,7 +6,18 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    false,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import JSON
 
@@ -14,7 +25,12 @@ from app.db.base import GUID, Base, TimestampMixin, utcnow
 
 
 class ProviderRun(Base):
+    """One row per backend LLM or paid-API call: counts, ids, price — never content."""
+
     __tablename__ = "provider_runs"
+    __table_args__ = (
+        Index("ix_provider_runs_workspace_id_created_at", "workspace_id", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
     workspace_id: Mapped[uuid.UUID] = mapped_column(
@@ -34,6 +50,31 @@ class ProviderRun(Base):
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="succeeded")
     metadata_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    attempt: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    token_cached: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    token_thinking: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tokens_estimated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    # Per-request priced calls (for example one web search) — not tokens.
+    unit_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    price_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # priced | fallback | free | unpriced
+    price_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # api | web
+    source: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="api", server_default="api"
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
