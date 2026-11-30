@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Any
 
 from app.ai.allowlist import embedding_profile_id
-from app.ai.contracts import ModelCapabilities
+from app.ai.contracts import EmbeddingResult, EmbeddingUsage, ModelCapabilities
 from app.ai.embeddings.validate import assert_vector
 from app.ai.errors import ProviderConfigurationError
 from app.ai.retry import with_bounded_retry
@@ -53,13 +54,26 @@ class GeminiEmbeddingAdapter:
     def dimensions(self) -> int:
         return self._dimensions
 
-    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        async def _once() -> list[list[float]]:
-            return [await self._embed_one(text) for text in texts]
+    async def embed_documents_with_usage(self, texts: list[str]) -> EmbeddingResult:
+        async def _once() -> EmbeddingResult:
+            vectors = [await self._embed_one(text) for text in texts]
+            return EmbeddingResult(
+                vectors=vectors,
+                usage=EmbeddingUsage(
+                    provider=self.provider,
+                    model=self.model,
+                    # embed_content reports no token count: estimate ~4 characters a token.
+                    input_tokens=estimate_tokens(texts),
+                    tokens_estimated=True,
+                ),
+            )
 
         return await with_bounded_retry(
             _once, max_retries=self.max_retries, provider=self.provider
         )
+
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return (await self.embed_documents_with_usage(texts)).vectors
 
     async def embed_query(self, text: str) -> list[float]:
         vectors = await self.embed_documents([text])
@@ -103,6 +117,11 @@ class GeminiEmbeddingAdapter:
             "model": self.model,
             "profile_id": self.profile_id,
         }
+
+
+def estimate_tokens(texts: list[str]) -> int:
+    """ceil(characters / 4) over the whole batch."""
+    return math.ceil(sum(len(text) for text in texts) / 4)
 
 
 def _embedding_values(response: Any) -> list[float]:

@@ -34,6 +34,63 @@ from app.services.usage import WorkspaceQuotaExceeded, current_period
 LedgerSource = Literal["api", "web"]
 
 _ID_MAX = 64
+# Metadata may carry ids, codes, counts, and flags. Anything that reads like content
+# is dropped: a key naming text, or a string that is long or contains whitespace.
+_TEXT_KEYS = frozenset(
+    {
+        "answer",
+        "content",
+        "instructions",
+        "prompt",
+        "question",
+        "raw_text",
+        "snippet",
+        "source_url",
+        "text",
+        "title",
+        "transcript",
+        "url",
+        "user_input",
+    }
+)
+_META_STR_MAX = 128
+_META_LIST_MAX = 50
+_META_DEPTH = 3
+
+
+def safe_metadata(values: dict[str, Any] | None) -> dict[str, Any]:
+    """Keys merged into `metadata_json`: never prompt, transcript, answer, or snippet text."""
+    out: dict[str, Any] = {}
+    for key, value in (values or {}).items():
+        cleaned = _safe_value(str(key), value, depth=0)
+        if cleaned is not _DROP:
+            out[str(key)] = cleaned
+    return out
+
+
+_DROP = object()
+
+
+def _safe_value(key: str, value: Any, *, depth: int) -> Any:
+    if key.lower() in _TEXT_KEYS or depth > _META_DEPTH:
+        return _DROP
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, str):
+        if len(value) > _META_STR_MAX or any(ch.isspace() for ch in value):
+            return _DROP
+        return value
+    if isinstance(value, (list, tuple)):
+        items = [_safe_value(key, item, depth=depth + 1) for item in value[:_META_LIST_MAX]]
+        return [item for item in items if item is not _DROP]
+    if isinstance(value, dict):
+        nested = {
+            str(k): _safe_value(str(k), v, depth=depth + 1) for k, v in value.items()
+        }
+        return {k: v for k, v in nested.items() if v is not _DROP}
+    return _DROP
 
 
 def ledger_idempotency_key(workspace_id: uuid.UUID, operation: str, request_hash: str) -> str:
@@ -156,6 +213,21 @@ class UsageLedger:
             # Keep the billed usage even though the caller will now roll back.
             await self._session.commit()
             raise quota_error
+        return run
+
+    async def annotate(
+        self, ledger_id: uuid.UUID | None, metadata: dict[str, Any] | None
+    ) -> ProviderRun | None:
+        """Merge service metadata (counts, ids, codes) into a row. Never adds text."""
+        if ledger_id is None:
+            return None
+        run = await self._session.get(ProviderRun, ledger_id)
+        if run is None:
+            return None
+        extra = safe_metadata(metadata)
+        if extra:
+            run.metadata_json = {**(run.metadata_json or {}), **extra}
+            await self._session.flush()
         return run
 
     async def _find_by_key(self, idempotency_key: str) -> ProviderRun | None:

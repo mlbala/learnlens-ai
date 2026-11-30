@@ -6,6 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from app.core.observability.llm_context import metering_disabled
 from app.guardrails_harness.runner import run_guardrails_harness
 
 
@@ -42,6 +43,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Offline fake providers only: no workspace pays. Any real provider still fails
+    # closed with UNMETERED_LLM_CALL inside metering_disabled.
+    with metering_disabled("offline_eval"):
+        return _main(argv)
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     report = run_guardrails_harness(
         corpus_path=args.corpus,

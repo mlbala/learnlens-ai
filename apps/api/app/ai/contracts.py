@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -38,6 +39,28 @@ class ModelUsage:
     model: str
     request_id: str | None
     tokens_estimated: bool = False
+    # Provider calls behind this result: retries after a timeout/429/5xx and the
+    # schema-clarification re-ask each count. Tokens below cover every billed attempt.
+    attempts: int = 1
+    cached_tokens: int | None = None
+    thinking_tokens: int | None = None
+    # `provider_runs.id` written by MeteredTextModel; None when the call was not metered.
+    ledger_id: uuid.UUID | None = None
+
+
+@dataclass(frozen=True)
+class EmbeddingUsage:
+    provider: str
+    model: str
+    input_tokens: int | None
+    tokens_estimated: bool = False
+    attempts: int = 1
+
+
+@dataclass(frozen=True)
+class EmbeddingResult:
+    vectors: list[list[float]]
+    usage: EmbeddingUsage
 
 
 @dataclass(frozen=True)
@@ -97,6 +120,8 @@ class EmbeddingModel(Protocol):
 
     @property
     def capabilities(self) -> ModelCapabilities: ...
+
+    async def embed_documents_with_usage(self, texts: list[str]) -> EmbeddingResult: ...
 
     async def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
 

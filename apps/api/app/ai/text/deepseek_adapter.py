@@ -95,32 +95,29 @@ class DeepSeekTextAdapter:
         except Exception as exc:  # noqa: BLE001
             raise map_sdk_exception(exc, provider=self.provider) from exc
 
+        usage = _usage(response, model=self.model)
         text = _chat_text(response)
-        if not text or not text.strip():
-            raise ProviderResponseInvalid(
-                "Provider returned blank structured output.",
-                provider=self.provider,
-                details={"error_kind": "blank_json"},
-            )
         try:
-            data = extract_json_object(text)
+            if not text or not text.strip():
+                raise ProviderResponseInvalid(
+                    "Provider returned blank structured output.",
+                    provider=self.provider,
+                    details={"error_kind": "blank_json"},
+                )
+            try:
+                data = extract_json_object(text)
+            except ProviderResponseInvalid as exc:
+                # DeepSeek-specific: empty object / whitespace-only after JSON mode
+                exc.provider = self.provider
+                raise
+            parsed = validate_against_schema(
+                data, request.response_schema, provider=self.provider
+            )
         except ProviderResponseInvalid as exc:
-            # DeepSeek-specific: empty object / whitespace-only after JSON mode
-            exc.provider = self.provider
+            # The malformed response was billed; retry adds these tokens to the total.
+            exc.usage = usage  # type: ignore[attr-defined]
             raise
-        parsed = validate_against_schema(data, request.response_schema, provider=self.provider)
-        usage = getattr(response, "usage", None)
-        return ModelResult(
-            parsed=parsed,
-            usage=ModelUsage(
-                input_tokens=getattr(usage, "prompt_tokens", None) if usage else None,
-                output_tokens=getattr(usage, "completion_tokens", None) if usage else None,
-                provider=self.provider,
-                model=self.model,
-                request_id=getattr(response, "id", None),
-            ),
-            raw_text=text,
-        )
+        return ModelResult(parsed=parsed, usage=usage, raw_text=text)
 
     async def health(self) -> dict[str, str]:
         return {"status": "configured", "provider": self.provider, "model": self.model}
@@ -133,3 +130,21 @@ def _chat_text(response: Any) -> str:
     message = getattr(choices[0], "message", None)
     content = getattr(message, "content", None) if message else None
     return content if isinstance(content, str) else ""
+
+
+def _usage(response: Any, *, model: str) -> ModelUsage:
+    """Chat Completions usage; DeepSeek reports cache hits as prompt_cache_hit_tokens."""
+    usage = getattr(response, "usage", None)
+
+    def count(name: str) -> int | None:
+        value = getattr(usage, name, None) if usage is not None else None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    return ModelUsage(
+        input_tokens=count("prompt_tokens"),
+        output_tokens=count("completion_tokens"),
+        provider=DeepSeekTextAdapter.provider,
+        model=model,
+        request_id=getattr(response, "id", None),
+        cached_tokens=count("prompt_cache_hit_tokens"),
+    )

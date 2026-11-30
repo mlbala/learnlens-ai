@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Query, Request
 
-from app.api.deps import CsrfAuth, CurrentAuth, DbSession, SettingsDep
+from app.api.deps import CsrfAuth, CurrentAuth, DbSession, SettingsDep, llm_context
 from app.api.v1.schemas import (
     CrossVideoConceptOut,
     ImportNoticeOut,
@@ -166,11 +166,13 @@ async def synthesize_playlist(
     idem = request.headers.get("Idempotency-Key")
     service = PlaylistSynthesisService(db, settings)
     try:
-        job, _result = await service.enqueue(
-            workspace_id=ctx.workspace.id,
-            playlist_id=playlist_id,
-            idempotency_key=idem,
-        )
+        # Eager mode synthesizes inline; a queued job binds its own context in the worker.
+        async with llm_context(request, ctx, "playlist_synthesis", playlist_id=playlist_id):
+            job, _result = await service.enqueue(
+                workspace_id=ctx.workspace.id,
+                playlist_id=playlist_id,
+                idempotency_key=idem,
+            )
     except PlaylistSynthesisError as exc:
         raise_api_error(
             exc.status_code,
@@ -212,10 +214,13 @@ async def get_playlist_summary(
             playlist_id=playlist_id,
         )
         if result is None and ensure:
-            result = await service.synthesize(
-                workspace_id=ctx.workspace.id,
-                playlist_id=playlist_id,
-            )
+            async with llm_context(
+                request, ctx, "playlist_synthesis", playlist_id=playlist_id
+            ):
+                result = await service.synthesize(
+                    workspace_id=ctx.workspace.id,
+                    playlist_id=playlist_id,
+                )
     except PlaylistSynthesisError as exc:
         raise_api_error(
             exc.status_code,

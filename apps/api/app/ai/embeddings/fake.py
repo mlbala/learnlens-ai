@@ -7,7 +7,7 @@ import math
 import struct
 
 from app.ai.allowlist import embedding_profile_id
-from app.ai.contracts import ModelCapabilities
+from app.ai.contracts import EmbeddingResult, EmbeddingUsage, ModelCapabilities
 from app.ai.embeddings.validate import assert_vector
 
 
@@ -30,8 +30,20 @@ class FakeEmbeddingAdapter:
     def dimensions(self) -> int:
         return self._dimensions
 
+    async def embed_documents_with_usage(self, texts: list[str]) -> EmbeddingResult:
+        return EmbeddingResult(
+            vectors=[self._embed_one(text) for text in texts],
+            usage=EmbeddingUsage(
+                provider=self.provider,
+                model=self.model,
+                # Deterministic offline count: one token per word.
+                input_tokens=sum(len(text.split()) for text in texts),
+                tokens_estimated=True,
+            ),
+        )
+
     async def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return [self._embed_one(text) for text in texts]
+        return (await self.embed_documents_with_usage(texts)).vectors
 
     async def embed_query(self, text: str) -> list[float]:
         return self._embed_one(text)

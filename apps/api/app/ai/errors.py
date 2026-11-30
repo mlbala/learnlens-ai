@@ -101,3 +101,11 @@ class ProviderNotSupported(ProviderError):
     code = "PROVIDER_NOT_SUPPORTED"
     retryable = False
     http_status = 400
+
+
+class UnmeteredLlmCall(ProviderError):
+    """A real-provider call with no llm_call_context: refused before any network request."""
+
+    code = "UNMETERED_LLM_CALL"
+    retryable = False
+    http_status = 500

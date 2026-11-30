@@ -6,6 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from app.core.observability.llm_context import metering_disabled
 from app.eval.runner import run_eval
 from app.eval.suite import run_eval_suite
 
@@ -37,6 +38,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Offline fake providers only: no workspace pays. Any real provider still fails
+    # closed with UNMETERED_LLM_CALL inside metering_disabled.
+    with metering_disabled("offline_eval"):
+        return _main(argv)
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.suite == "rag":
         report = run_eval(dataset_root=args.dataset, report_dir=args.out)

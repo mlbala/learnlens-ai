@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -12,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.contracts import ModelRequest, TextModel
 from app.ai.factory import build_text_model
+from app.core.observability.llm_context import llm_operation
 from app.core.policies.ai_guardrails import AiGuardrailError
 from app.core.policies.audit_policy import AuditRecord, get_audit_policy
 from app.core.settings import Settings
@@ -55,7 +55,6 @@ from app.domain.tutor_schemas import (
 )
 from app.domain.tutor_validate import TutorValidationError, validate_tutor_payload
 from app.services.usage import WorkspaceQuotaExceeded
-from app.services.usage_ledger import UsageLedger
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +112,6 @@ class TutorService:
         self._prefs = TutorPreferenceRepository(session)
         self._concepts = ConceptRepository(session)
         self._edges = ConceptEdgeRepository(session)
-        self._ledger = UsageLedger(session, settings)
 
     async def generate_deck(
         self,
@@ -194,13 +192,15 @@ class TutorService:
             temperature=0.0,
             timeout_seconds=self._settings.ai_request_timeout_seconds,
         )
-        started = time.perf_counter()
         try:
-            result = await self._text.generate_structured(request)
+            async with llm_operation("tutor_quiz", video_id=video_id):
+                result = await self._text.generate_structured(request)
         except AiGuardrailError as exc:
             status = 413 if "TOO_LARGE" in exc.code else 422
             raise TutorError(status, exc.code, exc.message) from exc
-        latency_ms = int((time.perf_counter() - started) * 1000)
+        except WorkspaceQuotaExceeded as exc:
+            # The metered model recorded the call; the result is not used.
+            raise TutorError(429, exc.code, exc.message) from exc
         payload = result.parsed if isinstance(result.parsed, dict) else {}
 
         try:
@@ -215,23 +215,8 @@ class TutorService:
                 "Generated practice content cited no verified transcript evidence.",
             )
 
-        try:
-            run = await self._ledger.record(
-                workspace_id=workspace_id,
-                user_id=user_id,
-                provider=getattr(self._text, "provider", "fake"),
-                model=getattr(self._text, "model", "unknown"),
-                operation="tutor_quiz",
-                request_hash=str(uuid.uuid5(uuid.NAMESPACE_URL, f"tutor:{video_id}:{user_id}")),
-                prompt_version=prompt_version(),
-                token_in=int(getattr(result.usage, "input_tokens", 0) or 0),
-                token_out=int(getattr(result.usage, "output_tokens", 0) or 0),
-                tokens_estimated=bool(getattr(result.usage, "tokens_estimated", False)),
-                latency_ms=latency_ms,
-                status="succeeded",
-            )
-        except WorkspaceQuotaExceeded as exc:
-            raise TutorError(429, exc.code, exc.message) from exc
+        # The metered model wrote this call's ledger row.
+        ledger_id = result.usage.ledger_id
 
         deck = await self._decks.create(
             workspace_id=workspace_id,
@@ -241,7 +226,7 @@ class TutorService:
             presentation_language=lang.value,
             source_revision=asset.source_revision,
             origin=validated.origin,
-            provider_run_id=run.id if run else None,
+            provider_run_id=ledger_id,
         )
 
         concept_map: dict[str, Concept] = {}

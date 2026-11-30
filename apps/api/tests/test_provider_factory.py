@@ -7,6 +7,7 @@ from app.ai.embeddings.gemini_adapter import GeminiEmbeddingAdapter
 from app.ai.embeddings.openai_adapter import OpenAIEmbeddingAdapter
 from app.ai.errors import ProviderConfigurationError, ProviderNotSupported
 from app.ai.factory import build_embedding_model, build_text_model
+from app.ai.metering import MeteredEmbeddingModel, MeteredTextModel
 from app.ai.text.deepseek_adapter import DeepSeekTextAdapter
 from app.core.policies.ai_guardrails import GuardedTextModel
 from app.core.settings import Settings, clear_settings_cache
@@ -29,13 +30,17 @@ def test_deepseek_chat_plus_gemini_embeddings_independent(monkeypatch: pytest.Mo
     embed = build_embedding_model(settings)
     assert isinstance(text, GuardedTextModel)
     assert text.provider == "deepseek"
-    assert isinstance(text._inner, DeepSeekTextAdapter)  # noqa: SLF001 — factory guard wrap
-    assert isinstance(embed, GeminiEmbeddingAdapter)
+    # Guarded(Metered(adapter)): each regeneration is its own ledger row.
+    metered = text._inner  # noqa: SLF001 — factory guard wrap
+    assert isinstance(metered, MeteredTextModel)
+    assert isinstance(metered._inner, DeepSeekTextAdapter)  # noqa: SLF001
+    assert isinstance(embed, MeteredEmbeddingModel)
+    assert isinstance(embed._inner, GeminiEmbeddingAdapter)  # noqa: SLF001
     assert embed.dimensions == 768
     assert "768" in embed.profile_id
 
 
-def test_build_text_model_unguarded_returns_inner(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_build_text_model_unguarded_is_still_metered(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AI_CHAT_PROVIDER", "deepseek")
     monkeypatch.setenv("AI_CHAT_MODEL", "deepseek-fixture-chat")
     monkeypatch.setenv("AI_CHAT_MODEL_ALLOWLIST", "deepseek-fixture-chat")
@@ -43,7 +48,8 @@ def test_build_text_model_unguarded_returns_inner(monkeypatch: pytest.MonkeyPatc
     clear_settings_cache()
     settings = Settings(_env_file=None)
     text = build_text_model(settings, guard=False)
-    assert isinstance(text, DeepSeekTextAdapter)
+    assert isinstance(text, MeteredTextModel)
+    assert isinstance(text._inner, DeepSeekTextAdapter)  # noqa: SLF001
 
 
 def test_deepseek_chat_plus_openai_embeddings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -62,7 +68,8 @@ def test_deepseek_chat_plus_openai_embeddings(monkeypatch: pytest.MonkeyPatch) -
     text = build_text_model(settings)
     embed = build_embedding_model(settings)
     assert text.provider == "deepseek"
-    assert isinstance(embed, OpenAIEmbeddingAdapter)
+    assert isinstance(embed, MeteredEmbeddingModel)
+    assert isinstance(embed._inner, OpenAIEmbeddingAdapter)  # noqa: SLF001
 
 
 def test_deepseek_embeddings_rejected(monkeypatch: pytest.MonkeyPatch) -> None:

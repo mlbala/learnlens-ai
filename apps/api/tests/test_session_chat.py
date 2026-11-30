@@ -521,3 +521,153 @@ def test_other_workspace_thread_is_not_readable_or_writable(client: TestClient) 
     copied_rows = _segment_rows(client, copied["video"]["id"])
     assert [row[1] for row in copied_rows] == [other["thread"]["id"]] * 3
     assert [row[0] for row in copied_rows] == [row["id"] for row in copied["segments"]]
+
+
+def test_lesson_question_with_web_search_meters_every_call(
+    client: TestClient, monkeypatch
+) -> None:
+    """Session 11: one ledger row per model/embedding call, named lesson_chat.*."""
+    from app.ai.embeddings.fake import FakeEmbeddingAdapter
+    from app.ai.factory import build_text_model
+    from app.ai.text.fake import FakeTextAdapter
+    from app.db.models import ProviderRun
+    from app.db.models.usage import UsageLimit
+    from app.services.session_judge import ModelSessionJudge
+
+    owner = _register(client, "chat-ledger@example.com")
+    workspace_id = uuid.UUID(owner["workspace"]["id"])
+    user_id = uuid.UUID(owner["user"]["id"])
+    saved = client.post(
+        "/api/v1/learning-history",
+        headers=auth_csrf_headers(client),
+        json={
+            "youtube_video_id": "photosyn001",
+            "title": "Photosynthesis in plant leaves",
+            "channel_title": "Known channel",
+            "summary": "How chlorophyll in plant leaves turns sunlight into sugar.",
+            "key_points": ["Chlorophyll absorbs sunlight", "Leaves make sugar"],
+            "transcript": (
+                "Chlorophyll in plant leaves absorbs sunlight.\n\n"
+                "Leaves turn sunlight, water, and carbon dioxide into sugar."
+            ),
+            "source_url": "https://www.youtube.com/watch?v=photosyn001",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    video_id = saved.json()["video"]["id"]
+    # The fake provider records no judge score by default; a factory-built judge does,
+    # so its call is metered like the rest of the turn.
+    client.app.state.session_judge = ModelSessionJudge(
+        build_text_model(client.app.state.settings)
+    )
+
+    calls = {"text": 0, "embed": 0}
+    text_call = FakeTextAdapter.generate_structured
+    embed_call = FakeEmbeddingAdapter.embed_documents_with_usage
+
+    async def counting_text(self, request):  # type: ignore[no-untyped-def]
+        calls["text"] += 1
+        return await text_call(self, request)
+
+    async def counting_embed(self, texts):  # type: ignore[no-untyped-def]
+        calls["embed"] += 1
+        return await embed_call(self, texts)
+
+    monkeypatch.setattr(FakeTextAdapter, "generate_structured", counting_text)
+    monkeypatch.setattr(FakeEmbeddingAdapter, "embed_documents_with_usage", counting_embed)
+
+    request_id = "lesson-ledger-req-1"
+    headers = {**auth_csrf_headers(client), "X-Request-ID": request_id}
+    question = "How do leaves use sunlight?"
+    retrieved = client.post(
+        f"/api/v1/lesson-chat/videos/{video_id}/retrieve",
+        headers=headers,
+        json={
+            "question": question,
+            "external_search": True,
+            "sources": [
+                {
+                    "title": "Chlorophyll and photosynthesis in leaves",
+                    "url": "https://doi.org/10.1000/paper-21",
+                    "snippet": (
+                        "Chlorophyll in plant leaves absorbs sunlight so leaves can "
+                        "make sugar during photosynthesis."
+                    ),
+                    "kind": "paper",
+                    "provider": "semantic_scholar",
+                }
+            ],
+        },
+    )
+    assert retrieved.status_code == 200, retrieved.text
+    posted = client.post(
+        f"/api/v1/lesson-chat/videos/{video_id}/messages",
+        headers=headers,
+        json={"question": question, "explanation_mode": "standard", "external_search": True},
+    )
+    assert posted.status_code == 200, posted.text
+    thread_id = posted.json()["thread"]["id"]
+
+    session_factory: async_sessionmaker[AsyncSession] = client.app.state.session_factory
+
+    async def _ledger() -> tuple[list[ProviderRun], int]:
+        async with session_factory() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(ProviderRun).where(ProviderRun.workspace_id == workspace_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            limits = await session.scalar(
+                select(UsageLimit).where(UsageLimit.workspace_id == workspace_id)
+            )
+            return rows, (limits.tokens_used if limits is not None else 0)
+
+    rows, tokens_used = anyio.run(_ledger)
+    text_rows = [r for r in rows if r.model == "fake-chat-v1"]
+    embed_rows = [r for r in rows if r.model == "fake-embed-v1"]
+    # Exactly one row for every call the turn made, nothing more.
+    assert len(text_rows) == calls["text"] > 0
+    assert len(embed_rows) == calls["embed"] > 0
+    assert len(rows) == len(text_rows) + len(embed_rows)
+
+    operations = {r.operation for r in rows}
+    assert {
+        "lesson_chat.embed_index",
+        "lesson_chat.embed_query",
+        "lesson_chat.rerank",
+        "lesson_chat.subject_gate",
+        "lesson_chat.answer",
+        "lesson_chat.review",
+        "lesson_chat.judge",
+    } <= operations
+    assert operations <= {
+        "lesson_chat.embed_index",
+        "lesson_chat.embed_query",
+        "lesson_chat.rerank",
+        "lesson_chat.subject_gate",
+        "lesson_chat.answer",
+        "lesson_chat.followup",
+        "lesson_chat.review",
+        "lesson_chat.judge",
+    }
+    assert all(r.request_id == request_id for r in rows)
+    assert all(r.user_id == user_id for r in rows)
+    # The fake has no rerank/gate fixture, so those calls fail schema validation and the
+    # lane falls back to lexical scoring. A failed call is still a recorded row.
+    failed = [r for r in rows if r.status != "succeeded"]
+    assert all(
+        r.status == "failed"
+        and r.operation in {"lesson_chat.rerank", "lesson_chat.subject_gate"}
+        and r.metadata_json["error_code"] == "PROVIDER_RESPONSE_INVALID"
+        for r in failed
+    ), [(r.operation, r.status, r.metadata_json.get("error_code")) for r in failed]
+    assert all(r.metadata_json["thread_id"] == thread_id for r in rows)
+    assert all(r.metadata_json["video_id"] == video_id for r in rows)
+    # The workspace total is exactly the sum of this turn's rows.
+    assert tokens_used == sum(
+        (r.token_in or 0) + (r.token_out or 0) + (r.token_thinking or 0) for r in rows
+    )

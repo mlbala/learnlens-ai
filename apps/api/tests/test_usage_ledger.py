@@ -9,8 +9,10 @@ from pathlib import Path
 
 import anyio
 import pytest
+from app.ai.metering import MeteredTextModel
 from app.ai.text.fake import FakeTextAdapter
 from app.core.observability.cost import PRICE_TABLE, estimate_provider_cost
+from app.core.observability.llm_context import llm_call_context
 from app.core.settings import Settings, clear_settings_cache
 from app.db.models import Playlist, PlaylistItem, ProviderRun, Video
 from app.db.models.usage import UsageLimit
@@ -38,6 +40,22 @@ class PricedFakeText(FakeTextAdapter):
 
     def __init__(self) -> None:
         super().__init__(model="gpt-4o-mini")
+
+
+def _metered(settings: Settings) -> MeteredTextModel:
+    """The priced fake behind the session 11 metering layer, as the factory wraps it."""
+    return MeteredTextModel(PricedFakeText(), settings=settings)
+
+
+def _billed_to(
+    client: TestClient, workspace_id: uuid.UUID, user_id: uuid.UUID | None = None
+):  # type: ignore[no-untyped-def]
+    return llm_call_context(
+        workspace_id=workspace_id,
+        user_id=user_id,
+        operation="test",
+        session_factory=_factory(client),
+    )
 
 
 def _register(client: TestClient, email: str) -> tuple[uuid.UUID, uuid.UUID]:
@@ -478,9 +496,9 @@ def test_summaries_now_count_tokens_and_spend(
     before_tokens, before_spend, _ = _totals(client, workspace_id)
 
     async def _run() -> None:
-        async with _factory(client)() as session:
+        async with _billed_to(client, workspace_id), _factory(client)() as session:
             await SummarizationService(
-                session, settings, text_model=PricedFakeText()
+                session, settings, text_model=_metered(settings)
             ).summarize_video(workspace_id=workspace_id, video_id=video_id)
             await session.commit()
 
@@ -492,8 +510,9 @@ def test_summaries_now_count_tokens_and_spend(
         r for r in _runs(client, workspace_id, "summary:") if r.model == "gpt-4o-mini"
     ]
     assert priced and all(r.price_status == "priced" for r in priced)
-    assert all(r.idempotency_key for r in priced)
     assert all(r.tokens_estimated for r in priced)
+    # One row per model call, written by the metering layer (no service-level key).
+    assert all(r.idempotency_key is None and r.status == "succeeded" for r in priced)
 
     # Re-running hits the summary cache: no new calls and no added usage.
     anyio.run(_run)
@@ -509,8 +528,8 @@ def test_tutor_now_counts_tokens_spend_user_and_latency(
     before_tokens, before_spend, _ = _totals(client, workspace_id)
 
     async def _run() -> None:
-        async with _factory(client)() as session:
-            await TutorService(session, settings, text_model=PricedFakeText()).generate_deck(
+        async with _billed_to(client, workspace_id, user_id), _factory(client)() as session:
+            await TutorService(session, settings, text_model=_metered(settings)).generate_deck(
                 workspace_id=workspace_id, user_id=user_id, video_id=video_id
             )
             await session.commit()
@@ -575,9 +594,9 @@ def test_playlist_synthesis_now_counts_tokens_and_spend(
     before_tokens, before_spend, _ = _totals(client, workspace_id)
 
     async def _run() -> None:
-        async with _factory(client)() as session:
+        async with _billed_to(client, workspace_id), _factory(client)() as session:
             await PlaylistSynthesisService(
-                session, settings, text_model=PricedFakeText()
+                session, settings, text_model=_metered(settings)
             ).synthesize(workspace_id=workspace_id, playlist_id=playlist_id)
             await session.commit()
 
@@ -588,9 +607,8 @@ def test_playlist_synthesis_now_counts_tokens_and_spend(
     runs = _runs(client, workspace_id, "summary:playlist:course")
     assert len(runs) == 1
     assert runs[0].price_status == "priced"
-    assert runs[0].idempotency_key == ledger_idempotency_key(
-        workspace_id, "summary:playlist:course", runs[0].request_hash
-    )
+    assert runs[0].metadata_json["playlist_id"] == str(playlist_id)
+    assert "coverage_label" in runs[0].metadata_json
 
 
 def test_usage_endpoint_reports_price_version(client: TestClient) -> None:

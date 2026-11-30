@@ -87,3 +87,49 @@ async def test_openai_embeddings_401() -> None:
     )
     with pytest.raises(ProviderConfigurationError):
         await adapter.embed_query("fixture")
+
+
+# --- Session 11: embedding usage -----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_openai_embeddings_report_prompt_tokens() -> None:
+    vector = [0.1] * 4
+    create = AsyncMock(
+        return_value=SimpleNamespace(
+            data=[
+                SimpleNamespace(index=1, embedding=vector),
+                SimpleNamespace(index=0, embedding=vector),
+            ],
+            usage=SimpleNamespace(prompt_tokens=17, total_tokens=17),
+        )
+    )
+    client = SimpleNamespace(embeddings=SimpleNamespace(create=create))
+    adapter = OpenAIEmbeddingAdapter(api_key="sk", model="e", dimensions=4, client=client)
+    result = await adapter.embed_documents_with_usage(["alpha", "beta"])
+    assert len(result.vectors) == 2
+    assert (result.usage.provider, result.usage.model) == ("openai", "e")
+    assert (result.usage.input_tokens, result.usage.tokens_estimated) == (17, False)
+    # The thin wrappers keep their old return types.
+    assert await adapter.embed_documents(["alpha"]) == [vector, vector]
+    assert await adapter.embed_query("alpha") == vector
+
+
+@pytest.mark.asyncio
+async def test_gemini_embeddings_estimate_tokens_from_characters() -> None:
+    embed = AsyncMock(return_value=SimpleNamespace(embedding=SimpleNamespace(values=[0.2] * 4)))
+    client = SimpleNamespace(models=SimpleNamespace(embed_content=embed))
+    adapter = GeminiEmbeddingAdapter(api_key="gem", model="e", dimensions=4, client=client)
+    result = await adapter.embed_documents_with_usage(["abcdefghi", "xy"])  # 11 chars
+    assert result.usage.input_tokens == 3  # ceil(11 / 4)
+    assert result.usage.tokens_estimated is True
+
+
+@pytest.mark.asyncio
+async def test_fake_embeddings_count_words() -> None:
+    from app.ai.embeddings.fake import FakeEmbeddingAdapter
+
+    adapter = FakeEmbeddingAdapter(dimensions=8)
+    result = await adapter.embed_documents_with_usage(["one two three", "four"])
+    assert (result.usage.input_tokens, result.usage.tokens_estimated) == (4, True)
+    assert result.vectors == await adapter.embed_documents(["one two three", "four"])

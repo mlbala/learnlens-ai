@@ -1,0 +1,364 @@
+"""Metered model wrappers: one ledger row per provider call made through the factory.
+
+`build_text_model` returns `GuardedTextModel(MeteredTextModel(adapter))` and
+`build_embedding_model` returns `MeteredEmbeddingModel(adapter)`. Each call reads
+the payer from `llm_call_context`, times the call, and writes one `provider_runs`
+row on its own short DB session, committed at once, so a later rollback of the
+request cannot erase a billed call. Rows hold counts, ids, and status only.
+
+A real provider with no context fails closed with `UNMETERED_LLM_CALL` before any
+network request. The fake provider with no context (offline unit tests, or inside
+`metering_disabled`) runs unmetered.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import logging
+import time
+import uuid
+from typing import Any
+
+from app.ai.contracts import (
+    EmbeddingModel,
+    EmbeddingResult,
+    ModelCapabilities,
+    ModelRequest,
+    ModelResult,
+    TextModel,
+)
+from app.ai.errors import UnmeteredLlmCall
+from app.core.observability.llm_context import (
+    LlmCallContext,
+    current_llm_context,
+    metering_disabled_reason,
+)
+from app.core.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+OFFLINE_PROVIDER = "fake"
+EMBED_INDEX = "embed.index"
+EMBED_QUERY = "embed.query"
+
+
+def resolve_llm_context(provider: str) -> LlmCallContext | None:
+    """The context to bill, or None for an unmetered fake call. Never None for real."""
+    is_fake = provider.strip().lower() == OFFLINE_PROVIDER
+    disabled = metering_disabled_reason()
+    if disabled is not None:
+        if is_fake:
+            return None
+        raise UnmeteredLlmCall(
+            "Metering can be disabled only for the fake provider.",
+            provider=provider,
+            details={"error_kind": "metering_disabled_real_provider"},
+        )
+    ctx = current_llm_context()
+    if ctx is None:
+        if is_fake:
+            return None
+        raise UnmeteredLlmCall(
+            "LLM call has no llm_call_context; refusing to call an unmetered provider.",
+            provider=provider,
+            details={"error_kind": "missing_llm_context"},
+        )
+    if ctx.session_factory is None:
+        raise UnmeteredLlmCall(
+            "llm_call_context has no ledger session factory.",
+            provider=provider,
+            details={"error_kind": "missing_ledger_session"},
+        )
+    return ctx
+
+
+def _hash(*parts: str) -> str:
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part.encode("utf-8"))
+        digest.update(b"\x1f")
+    return digest.hexdigest()
+
+
+def _error_code(exc: BaseException) -> str:
+    code = getattr(exc, "code", None)
+    return str(code) if isinstance(code, str) and code else type(exc).__name__
+
+
+async def _write_row(
+    ctx: LlmCallContext,
+    settings: Settings,
+    *,
+    provider: str,
+    model: str,
+    operation: str,
+    request_hash: str,
+    prompt_version: str,
+    token_in: int | None,
+    token_out: int | None,
+    token_cached: int | None,
+    token_thinking: int | None,
+    tokens_estimated: bool,
+    latency_ms: int,
+    status: str,
+    attempt: int,
+    metadata: dict[str, Any],
+) -> uuid.UUID:
+    """Insert and commit one row on a fresh session. Quota errors propagate."""
+    # Lazy import: services import the ai package, so a top-level import would cycle.
+    from app.services.usage_ledger import UsageLedger
+
+    async with ctx.session_factory() as session:
+        try:
+            run = await UsageLedger(session, settings).record(
+                workspace_id=ctx.workspace_id,
+                user_id=ctx.user_id,
+                provider=provider,
+                model=model,
+                operation=operation,
+                request_hash=request_hash,
+                prompt_version=prompt_version,
+                token_in=token_in,
+                token_out=token_out,
+                token_cached=token_cached,
+                token_thinking=token_thinking,
+                tokens_estimated=tokens_estimated,
+                latency_ms=latency_ms,
+                status=status,
+                attempt=attempt,
+                source="api",
+                request_id=ctx.request_id,
+                trace_id=ctx.trace_id,
+                metadata_json=metadata,
+            )
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+        return run.id
+
+
+async def _write_failed_row(
+    ctx: LlmCallContext,
+    settings: Settings,
+    exc: Exception,
+    **fields: Any,
+) -> uuid.UUID | None:
+    """Record a failed call. Never masks the provider error the caller must see."""
+    from app.services.usage import WorkspaceQuotaExceeded
+
+    billed = getattr(exc, "billed_usage", None)
+    try:
+        return await _write_row(
+            ctx,
+            settings,
+            token_in=getattr(billed, "input_tokens", None),
+            token_out=getattr(billed, "output_tokens", None),
+            token_cached=getattr(billed, "cached_tokens", None),
+            token_thinking=getattr(billed, "thinking_tokens", None),
+            tokens_estimated=bool(getattr(billed, "tokens_estimated", False)),
+            status="failed",
+            attempt=int(getattr(exc, "attempts", 1) or 1),
+            **fields,
+        )
+    except WorkspaceQuotaExceeded:
+        # The row is committed and flagged over_cap; the provider error still wins.
+        return None
+    except Exception:  # noqa: BLE001 — recording must not hide the original failure
+        logger.exception("llm_ledger_failed_row_not_written")
+        return None
+
+
+class MeteredTextModel:
+    """TextModel decorator: one ledger row per generate_structured call."""
+
+    def __init__(self, inner: TextModel, *, settings: Settings) -> None:
+        self._inner = inner
+        self._settings = settings
+
+    @property
+    def provider(self) -> str:
+        return self._inner.provider
+
+    @property
+    def model(self) -> str:
+        return self._inner.model
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return self._inner.capabilities
+
+    async def generate_structured(self, request: ModelRequest) -> ModelResult:
+        ctx = resolve_llm_context(self.provider)
+        if ctx is None:
+            return await self._inner.generate_structured(request)
+
+        operation = ctx.operation or request.purpose
+        request_hash = _hash(
+            "text",
+            self.provider,
+            self.model,
+            request.purpose,
+            request.prompt_version,
+            request.instructions,
+            request.user_input,
+        )
+        metadata: dict[str, Any] = {**ctx.metadata, "purpose": request.purpose}
+        started = time.perf_counter()
+        try:
+            result = await self._inner.generate_structured(request)
+        except Exception as exc:
+            metadata["error_code"] = _error_code(exc)
+            failed_id = await _write_failed_row(
+                ctx,
+                self._settings,
+                exc,
+                provider=self.provider,
+                model=self.model,
+                operation=operation,
+                request_hash=request_hash,
+                prompt_version=request.prompt_version,
+                latency_ms=_elapsed_ms(started),
+                metadata=metadata,
+            )
+            _attach_ledger_id(exc, failed_id)
+            raise
+
+        usage = result.usage
+        ledger_id = await _write_row(
+            ctx,
+            self._settings,
+            provider=usage.provider or self.provider,
+            model=usage.model or self.model,
+            operation=operation,
+            request_hash=request_hash,
+            prompt_version=request.prompt_version,
+            token_in=usage.input_tokens,
+            token_out=usage.output_tokens,
+            token_cached=usage.cached_tokens,
+            token_thinking=usage.thinking_tokens,
+            tokens_estimated=usage.tokens_estimated,
+            latency_ms=_elapsed_ms(started),
+            status="succeeded",
+            attempt=usage.attempts,
+            metadata=metadata,
+        )
+        return dataclasses.replace(
+            result, usage=dataclasses.replace(usage, ledger_id=ledger_id)
+        )
+
+    async def health(self) -> dict[str, str]:
+        return await self._inner.health()
+
+
+class MeteredEmbeddingModel:
+    """EmbeddingModel decorator: one ledger row per embedding batch."""
+
+    def __init__(self, inner: EmbeddingModel, *, settings: Settings) -> None:
+        self._inner = inner
+        self._settings = settings
+
+    @property
+    def provider(self) -> str:
+        return self._inner.provider
+
+    @property
+    def model(self) -> str:
+        return self._inner.model
+
+    @property
+    def profile_id(self) -> str:
+        return self._inner.profile_id
+
+    @property
+    def dimensions(self) -> int:
+        return self._inner.dimensions
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return self._inner.capabilities
+
+    async def embed_documents_with_usage(self, texts: list[str]) -> EmbeddingResult:
+        return await self._metered(texts, fallback_operation=EMBED_INDEX)
+
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return (await self._metered(texts, fallback_operation=EMBED_INDEX)).vectors
+
+    async def embed_query(self, text: str) -> list[float]:
+        return (await self._metered([text], fallback_operation=EMBED_QUERY)).vectors[0]
+
+    async def _metered(self, texts: list[str], *, fallback_operation: str) -> EmbeddingResult:
+        ctx = resolve_llm_context(self.provider)
+        if ctx is None:
+            return await self._inner.embed_documents_with_usage(texts)
+
+        operation = ctx.operation or fallback_operation
+        request_hash = _hash("embed", self.provider, self.model, self.profile_id, *texts)
+        metadata: dict[str, Any] = {
+            **ctx.metadata,
+            "embed_kind": fallback_operation,
+            "input_count": len(texts),
+        }
+        started = time.perf_counter()
+        try:
+            result = await self._inner.embed_documents_with_usage(texts)
+        except Exception as exc:
+            metadata["error_code"] = _error_code(exc)
+            failed_id = await _write_failed_row(
+                ctx,
+                self._settings,
+                exc,
+                provider=self.provider,
+                model=self.model,
+                operation=operation,
+                request_hash=request_hash,
+                prompt_version="",
+                latency_ms=_elapsed_ms(started),
+                metadata=metadata,
+            )
+            _attach_ledger_id(exc, failed_id)
+            raise
+
+        usage = result.usage
+        await _write_row(
+            ctx,
+            self._settings,
+            provider=usage.provider or self.provider,
+            model=usage.model or self.model,
+            operation=operation,
+            request_hash=request_hash,
+            prompt_version="",
+            token_in=usage.input_tokens,
+            token_out=None,
+            token_cached=None,
+            token_thinking=None,
+            tokens_estimated=usage.tokens_estimated,
+            latency_ms=_elapsed_ms(started),
+            status="succeeded",
+            attempt=usage.attempts,
+            metadata=metadata,
+        )
+        return result
+
+    async def health(self) -> dict[str, str]:
+        return await self._inner.health()
+
+
+def ledger_id_of(exc: BaseException) -> uuid.UUID | None:
+    """The failed call's ledger row id, when the metered layer recorded one."""
+    value = getattr(exc, "ledger_id", None)
+    return value if isinstance(value, uuid.UUID) else None
+
+
+def _attach_ledger_id(exc: Exception, ledger_id: uuid.UUID | None) -> None:
+    if ledger_id is None:
+        return
+    try:
+        exc.ledger_id = ledger_id  # type: ignore[attr-defined]
+    except AttributeError:  # pragma: no cover — exceptions with __slots__
+        pass
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.perf_counter() - started) * 1000)

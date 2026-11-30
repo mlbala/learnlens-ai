@@ -5,7 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.observability.llm_context import llm_call_context
 from app.core.observability.metrics import get_worker_metrics
 from app.core.observability.tracing import (
     bind_from_celery_headers,
@@ -22,13 +28,41 @@ from app.workers.celery_app import celery_app
 logger = logging.getLogger(__name__)
 
 
+@asynccontextmanager
+async def _job_llm_context(
+    session: AsyncSession,
+    session_factory: Any,
+    job_id: uuid.UUID,
+    operation: str,
+) -> AsyncIterator[None]:
+    """Bill model calls in this task to the job's workspace (request/trace ids from headers)."""
+    from app.db.repositories import IngestionJobRepository
+
+    job = await IngestionJobRepository(session).get_by_id(job_id)
+    if job is None:
+        # The service reports the missing job; nothing can be billed.
+        yield
+        return
+    async with llm_call_context(
+        workspace_id=job.workspace_id,
+        user_id=None,
+        operation=operation,
+        session_factory=session_factory,
+        metadata={"job_id": job_id},
+    ):
+        yield
+
+
 async def _process_job_async(job_id: uuid.UUID) -> str:
     clear_settings_cache()
     settings = get_settings()
     engine = create_engine(settings)
     session_factory = create_session_factory(engine)
     try:
-        async with session_factory() as session:
+        async with (
+            session_factory() as session,
+            _job_llm_context(session, session_factory, job_id, "transcript_job"),
+        ):
             service = TranscriptIngestService(session, settings)
             # Bounded retry loop inside the task (no unbounded Celery recursion).
             max_attempts = settings.transcript_job_max_attempts
@@ -51,7 +85,10 @@ async def _process_media_job_async(job_id: uuid.UUID) -> str:
     engine = create_engine(settings)
     session_factory = create_session_factory(engine)
     try:
-        async with session_factory() as session:
+        async with (
+            session_factory() as session,
+            _job_llm_context(session, session_factory, job_id, "media_job"),
+        ):
             service = MediaIngestService(session, settings)
             max_attempts = settings.media_job_max_attempts
             final_status = "unknown"
@@ -72,7 +109,10 @@ async def _process_playlist_synthesis_async(job_id: uuid.UUID) -> str:
     engine = create_engine(settings)
     session_factory = create_session_factory(engine)
     try:
-        async with session_factory() as session:
+        async with (
+            session_factory() as session,
+            _job_llm_context(session, session_factory, job_id, "playlist_synthesis"),
+        ):
             from app.db.repositories import IngestionJobRepository
 
             service = PlaylistSynthesisService(session, settings)

@@ -6,14 +6,17 @@ from app.ai.allowlist import assert_chat_selection, assert_embed_selection
 from app.ai.contracts import EmbeddingModel, TextModel
 from app.ai.embeddings import FakeEmbeddingAdapter, GeminiEmbeddingAdapter, OpenAIEmbeddingAdapter
 from app.ai.errors import ProviderConfigurationError, ProviderNotSupported
+from app.ai.metering import MeteredEmbeddingModel, MeteredTextModel
 from app.ai.text import DeepSeekTextAdapter, FakeTextAdapter, GeminiTextAdapter, OpenAITextAdapter
 from app.core.settings import Settings
 
 
 def build_text_model(settings: Settings, *, guard: bool = True) -> TextModel:
     """
-    Build a chat TextModel. By default wraps with GuardedTextModel so every
-    generate_structured call gets evidence sanitization + OutputPolicy.
+    Build a chat TextModel: `GuardedTextModel(MeteredTextModel(adapter))`.
+
+    The metered layer sits under the guard, so each guardrail regeneration writes
+    its own ledger row. `guard=False` still meters.
     """
     # Lazy import avoids circular: ai_guardrails -> ai.contracts -> ai.__init__ -> factory.
     from app.core.policies.ai_guardrails import GuardedTextModel
@@ -66,16 +69,22 @@ def build_text_model(settings: Settings, *, guard: bool = True) -> TextModel:
             provider=provider,
         )
 
+    metered: TextModel = MeteredTextModel(inner, settings=settings)
     if not guard:
-        return inner
+        return metered
     return GuardedTextModel(
-        inner,
+        metered,
         max_input_characters=settings.ai_max_input_characters,
         max_regen_loops=settings.ai_guardrails_max_regen_loops,
     )
 
 
 def build_embedding_model(settings: Settings) -> EmbeddingModel:
+    """Build an embedding model wrapped in MeteredEmbeddingModel (one row per batch)."""
+    return MeteredEmbeddingModel(_build_embedding_adapter(settings), settings=settings)
+
+
+def _build_embedding_adapter(settings: Settings) -> EmbeddingModel:
     provider, model = assert_embed_selection(settings)
     dims = settings.ai_embed_dimensions
     retries = settings.ai_max_retries
