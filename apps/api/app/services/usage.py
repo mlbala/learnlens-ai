@@ -91,8 +91,32 @@ class UsageService:
             spend_cap_usd=Decimal(str(self._settings.usage_workspace_spend_cap_usd)),
         )
 
+    async def _peek(self, workspace_id: uuid.UUID) -> UsageLimit:
+        """Read-only: an unsaved zero row when none exists yet.
+
+        Checks must not insert the period row in the request transaction: the
+        ledger writes on its own session and would wait on that uncommitted insert
+        while the request waits on the model call.
+        """
+        period = current_period()
+        row = await self._limits.get(workspace_id=workspace_id, period=period)
+        if row is not None:
+            return row
+        return UsageLimit(
+            workspace_id=workspace_id,
+            period=period,
+            jobs_used=0,
+            tokens_used=0,
+            requests_used=0,
+            estimated_spend_usd=Decimal("0"),
+            jobs_cap=self._settings.usage_workspace_jobs_cap,
+            tokens_cap=self._settings.usage_workspace_tokens_cap,
+            requests_cap=self._settings.usage_workspace_requests_cap,
+            spend_cap_usd=Decimal(str(self._settings.usage_workspace_spend_cap_usd)),
+        )
+
     async def check_request_allowed(self, workspace_id: uuid.UUID) -> None:
-        row = await self._row(workspace_id)
+        row = await self._peek(workspace_id)
         if row.requests_used >= row.requests_cap:
             raise WorkspaceQuotaExceeded(
                 "USAGE_QUOTA_EXCEEDED",
@@ -105,7 +129,7 @@ class UsageService:
             )
 
     async def check_job_allowed(self, workspace_id: uuid.UUID) -> None:
-        row = await self._row(workspace_id)
+        row = await self._peek(workspace_id)
         if row.jobs_used >= row.jobs_cap:
             raise WorkspaceQuotaExceeded(
                 "WORKSPACE_JOB_QUOTA_EXCEEDED",
@@ -116,7 +140,7 @@ class UsageService:
     async def check_tokens_allowed(
         self, workspace_id: uuid.UUID, *, additional_tokens: int
     ) -> None:
-        row = await self._row(workspace_id)
+        row = await self._peek(workspace_id)
         if row.tokens_used + max(0, additional_tokens) > row.tokens_cap:
             raise WorkspaceQuotaExceeded(
                 "WORKSPACE_TOKEN_QUOTA_EXCEEDED",

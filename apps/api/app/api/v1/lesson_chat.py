@@ -6,7 +6,7 @@ import uuid
 
 from fastapi import APIRouter, Request
 
-from app.api.deps import CsrfAuth, CurrentAuth, DbSession, SettingsDep
+from app.api.deps import CsrfAuth, CurrentAuth, DbSession, SettingsDep, llm_context
 from app.api.v1.schemas import (
     ChatThreadOut,
     EvidencePassageOut,
@@ -173,14 +173,15 @@ async def retrieve_lesson_evidence(
         for source in body.sources
     ]
     try:
-        thread, packet = await service.retrieve(
-            workspace_id=ctx.workspace.id,
-            user_id=ctx.user.id,
-            video_id=video_id,
-            question=body.question,
-            external_search=body.external_search,
-            sources=hits if body.external_search else [],
-        )
+        async with llm_context(request, ctx, "lesson_chat", video_id=video_id):
+            thread, packet = await service.retrieve(
+                workspace_id=ctx.workspace.id,
+                user_id=ctx.user.id,
+                video_id=video_id,
+                question=body.question,
+                external_search=body.external_search,
+                sources=hits if body.external_search else [],
+            )
     except SessionChatError as exc:
         _fail(exc, request_id)
     passages = [
@@ -219,15 +220,16 @@ async def post_lesson_chat_message(
     request_id = getattr(request.state, "request_id", None)
     service = _service(request, db, settings)
     try:
-        result = await service.post_message(
-            workspace_id=ctx.workspace.id,
-            user_id=ctx.user.id,
-            video_id=video_id,
-            question=body.question,
-            explanation_mode=body.explanation_mode,
-            external_search=body.external_search,
-            answer=_answer_payload(body),
-        )
+        async with llm_context(request, ctx, "lesson_chat", video_id=video_id):
+            result = await service.post_message(
+                workspace_id=ctx.workspace.id,
+                user_id=ctx.user.id,
+                video_id=video_id,
+                question=body.question,
+                explanation_mode=body.explanation_mode,
+                external_search=body.external_search,
+                answer=_answer_payload(body),
+            )
     except SessionChatError as exc:
         _fail(exc, request_id)
     return _stored(result)
@@ -265,15 +267,16 @@ async def post_lesson_chat_on_thread(
         thread = await service.get_thread(thread_id=thread_id, workspace_id=ctx.workspace.id)
         if thread is None or thread.scope_kind != "video" or thread.scope_id is None:
             raise SessionChatError(404, "NOT_FOUND", "Resource not found.")
-        result = await service.post_message(
-            workspace_id=ctx.workspace.id,
-            user_id=ctx.user.id,
-            video_id=thread.scope_id,
-            question=body.question,
-            explanation_mode=body.explanation_mode,
-            external_search=body.external_search,
-            answer=_answer_payload(body),
-        )
+        async with llm_context(request, ctx, "lesson_chat", video_id=thread.scope_id):
+            result = await service.post_message(
+                workspace_id=ctx.workspace.id,
+                user_id=ctx.user.id,
+                video_id=thread.scope_id,
+                question=body.question,
+                explanation_mode=body.explanation_mode,
+                external_search=body.external_search,
+                answer=_answer_payload(body),
+            )
     except SessionChatError as exc:
         _fail(exc, request_id)
     return _stored(result)

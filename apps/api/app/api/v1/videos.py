@@ -8,7 +8,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 
-from app.api.deps import CsrfAuth, CurrentAuth, DbSession, SettingsDep
+from app.api.deps import CsrfAuth, CurrentAuth, DbSession, SettingsDep, llm_context
 from app.api.v1.schemas import (
     ChapterListResponse,
     ChapterOut,
@@ -188,17 +188,19 @@ async def upload_transcript(
 
     service = TranscriptIngestService(db, settings)
     try:
-        result = await service.ingest(
-            workspace_id=ctx.workspace.id,
-            user_id=ctx.user.id,
-            video_id=video_id,
-            raw=raw,
-            rights_attested=rights_attested,
-            filename=filename,
-            content_type=content_type,
-            source_kind_hint=kind_hint,
-            idempotency_key=idem,
-        )
+        # Eager mode summarizes inline after ingest; a queued job binds its own context.
+        async with llm_context(request, ctx, "transcript_ingest", video_id=video_id):
+            result = await service.ingest(
+                workspace_id=ctx.workspace.id,
+                user_id=ctx.user.id,
+                video_id=video_id,
+                raw=raw,
+                rights_attested=rights_attested,
+                filename=filename,
+                content_type=content_type,
+                source_kind_hint=kind_hint,
+                idempotency_key=idem,
+            )
     except TranscriptIngestError as exc:
         raise_api_error(
             exc.status_code,
@@ -419,11 +421,12 @@ async def list_summaries(
         service = SummarizationService(db, settings)
         try:
             kinds = [summary_kind] if summary_kind else None
-            await service.summarize_video(
-                workspace_id=ctx.workspace.id,
-                video_id=video_id,
-                kinds=kinds,
-            )
+            async with llm_context(request, ctx, "video_summary", video_id=video_id):
+                await service.summarize_video(
+                    workspace_id=ctx.workspace.id,
+                    video_id=video_id,
+                    kinds=kinds,
+                )
         except SummarizationError as exc:
             raise_api_error(
                 exc.status_code,
@@ -475,10 +478,11 @@ async def summarize_video(
 
     service = SummarizationService(db, settings)
     try:
-        result = await service.summarize_video(
-            workspace_id=ctx.workspace.id,
-            video_id=video_id,
-        )
+        async with llm_context(request, ctx, "video_summary", video_id=video_id):
+            result = await service.summarize_video(
+                workspace_id=ctx.workspace.id,
+                video_id=video_id,
+            )
     except SummarizationError as exc:
         raise_api_error(
             exc.status_code,

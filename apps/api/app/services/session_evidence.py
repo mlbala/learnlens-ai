@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.contracts import TextModel
 from app.ai.factory import build_embedding_model, build_text_model
+from app.core.observability.llm_context import llm_operation
 from app.core.settings import Settings
 from app.db.models import ExternalEvidence, TranscriptSegment, Video
 from app.retrieval.contracts import ChunkIndexRecord
@@ -167,15 +168,17 @@ class SessionEvidenceService:
             else []
         )
         asset_id = segments[0].asset_id if segments else video_id
-        await index_origin_points(
-            self._settings,
-            _video_points(segments, watch_url=watch_url, asset_id=asset_id),
-        )
-        if external_search:
+        ids = {"thread_id": thread_id, "video_id": video_id}
+        async with llm_operation("lesson_chat.embed_index", **ids):
             await index_origin_points(
                 self._settings,
-                _external_points(external_rows, asset_id=asset_id),
+                _video_points(segments, watch_url=watch_url, asset_id=asset_id),
             )
+            if external_search:
+                await index_origin_points(
+                    self._settings,
+                    _external_points(external_rows, asset_id=asset_id),
+                )
         video_passages = await self._search_lane(
             workspace_id=workspace_id,
             video_id=video_id,
@@ -186,13 +189,14 @@ class SessionEvidenceService:
             external_rows=[],
         )
         text_model = None if self._reranker is not None else build_text_model(self._settings)
-        video_scored, video_kept = await rank_lane(
-            question=question,
-            passages=video_passages,
-            origin=ORIGIN_VIDEO,
-            text_model=text_model,
-            reranker=self._reranker,
-        )
+        async with llm_operation("lesson_chat.rerank", **ids):
+            video_scored, video_kept = await rank_lane(
+                question=question,
+                passages=video_passages,
+                origin=ORIGIN_VIDEO,
+                text_model=text_model,
+                reranker=self._reranker,
+            )
         video_best = best_score(video_scored)
         external_kept: list[LanePassage] = []
         off_subject = 0
@@ -206,20 +210,22 @@ class SessionEvidenceService:
                 segments=[],
                 external_rows=external_rows,
             )
-            _external_scored, external_kept = await rank_lane(
-                question=question,
-                passages=external_passages,
-                origin=ORIGIN_EXTERNAL,
-                text_model=text_model,
-                reranker=self._reranker,
-            )
+            async with llm_operation("lesson_chat.rerank", **ids):
+                _external_scored, external_kept = await rank_lane(
+                    question=question,
+                    passages=external_passages,
+                    origin=ORIGIN_EXTERNAL,
+                    text_model=text_model,
+                    reranker=self._reranker,
+                )
             # Ranking judged the question only; drop results on a different subject.
-            external_kept, off_subject = await gate_by_subject(
-                external_kept,
-                subject=subject,
-                question=question,
-                gate=self._resolve_subject_gate(text_model),
-            )
+            async with llm_operation("lesson_chat.subject_gate", **ids):
+                external_kept, off_subject = await gate_by_subject(
+                    external_kept,
+                    subject=subject,
+                    question=question,
+                    gate=self._resolve_subject_gate(text_model),
+                )
         decision = decide(
             external_search=external_search,
             best_video_score=video_best,
@@ -267,10 +273,11 @@ class SessionEvidenceService:
         )
         if store.count_points(collection) == 0:
             return []
-        dense = verify_vector_dimensions(
-            await build_embedding_model(self._settings).embed_query(question),
-            profile=profile,
-        )
+        async with llm_operation(
+            "lesson_chat.embed_query", thread_id=thread_id, video_id=video_id
+        ):
+            query_vector = await build_embedding_model(self._settings).embed_query(question)
+        dense = verify_vector_dimensions(query_vector, profile=profile)
         scope = build_tenant_scope(
             workspace_id=workspace_id,
             video_ids=[video_id],

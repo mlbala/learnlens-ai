@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -13,12 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.contracts import ModelRequest, TextModel
 from app.ai.factory import build_text_model
+from app.ai.metering import ledger_id_of
+from app.core.observability.llm_context import llm_operation
 from app.core.settings import Settings
 from app.db.models import (
     IngestionJob,
     Playlist,
     PlaylistItem,
-    ProviderRun,
     Summary,
     Video,
 )
@@ -45,7 +45,7 @@ from app.domain.playlist_synthesis_validate import validate_playlist_synthesis_p
 from app.domain.summary_schemas import SummaryKind
 from app.services.summarization import SummarizationService, make_cache_key
 from app.services.usage import WorkspaceQuotaExceeded
-from app.services.usage_ledger import UsageLedger, ledger_idempotency_key
+from app.services.usage_ledger import UsageLedger
 
 logger = logging.getLogger(__name__)
 
@@ -310,44 +310,12 @@ class PlaylistSynthesisService:
                 )
         return None
 
-    async def _record_run(
-        self,
-        *,
-        workspace_id: uuid.UUID,
-        provider: str,
-        model: str,
-        cache_key: str,
-        token_in: int | None,
-        token_out: int | None,
-        tokens_estimated: bool,
-        latency_ms: int,
-        status: str,
-        metadata_json: dict[str, Any],
-    ) -> ProviderRun:
-        """Ledger one synthesis call. Succeeded calls dedupe on the synthesis cache key."""
-        operation = "summary:playlist:course"
-        try:
-            return await self._ledger.record(
-                workspace_id=workspace_id,
-                provider=provider,
-                model=model,
-                operation=operation,
-                request_hash=cache_key,
-                prompt_version=prompt_version(),
-                token_in=token_in,
-                token_out=token_out,
-                tokens_estimated=tokens_estimated,
-                latency_ms=latency_ms,
-                status=status,
-                idempotency_key=(
-                    ledger_idempotency_key(workspace_id, operation, cache_key)
-                    if status == "succeeded"
-                    else None
-                ),
-                metadata_json=metadata_json,
-            )
-        except WorkspaceQuotaExceeded as exc:
-            raise PlaylistSynthesisError(429, exc.code, exc.message) from exc
+    async def _annotate_run(
+        self, ledger_id: uuid.UUID | None, metadata_json: dict[str, Any]
+    ) -> uuid.UUID | None:
+        """The metered model wrote the call's row; add the synthesis counts to it."""
+        await self._ledger.annotate(ledger_id, metadata_json)
+        return ledger_id
 
     async def synthesize(
         self,
@@ -487,7 +455,6 @@ class PlaylistSynthesisService:
                 coverage=dict(row.coverage_json or {}),
             )
 
-        started = time.perf_counter()
         request = ModelRequest(
             purpose="playlist_summary",
             instructions=instructions(),
@@ -509,8 +476,12 @@ class PlaylistSynthesisService:
         )
 
         try:
-            result = await model.generate_structured(request)
+            async with llm_operation("summary:playlist:course", playlist_id=playlist_id):
+                result = await model.generate_structured(request)
             provider_calls = 1
+        except WorkspaceQuotaExceeded as exc:
+            # The metered model recorded the call; the result is not used.
+            raise PlaylistSynthesisError(429, exc.code, exc.message) from exc
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "playlist_synthesis_provider_failed",
@@ -519,17 +490,9 @@ class PlaylistSynthesisService:
                     "error_type": type(exc).__name__,
                 },
             )
-            run = await self._record_run(
-                workspace_id=workspace_id,
-                provider=model.provider,
-                model=model.model,
-                cache_key=cache_key,
-                token_in=None,
-                token_out=None,
-                tokens_estimated=False,
-                latency_ms=int((time.perf_counter() - started) * 1000),
-                status="failed",
-                metadata_json={"error_kind": type(exc).__name__},
+            run_id = await self._annotate_run(
+                ledger_id_of(exc),
+                {"error_kind": type(exc).__name__},
             )
             row = await self._summaries.upsert(
                 workspace_id=workspace_id,
@@ -547,7 +510,7 @@ class PlaylistSynthesisService:
                     "origin": "error",
                 },
                 coverage_json={**coverage_base, "status": "failed"},
-                provider_run_id=run.id,
+                provider_run_id=run_id,
                 cache_key=cache_key,
                 status="failed",
             )
@@ -596,17 +559,9 @@ class PlaylistSynthesisService:
             ),
         }
 
-        run = await self._record_run(
-            workspace_id=workspace_id,
-            provider=result.usage.provider,
-            model=result.usage.model,
-            cache_key=cache_key,
-            token_in=result.usage.input_tokens,
-            token_out=result.usage.output_tokens,
-            tokens_estimated=result.usage.tokens_estimated,
-            latency_ms=int((time.perf_counter() - started) * 1000),
-            status="succeeded",
-            metadata_json={
+        run_id = await self._annotate_run(
+            result.usage.ledger_id,
+            {
                 "dropped_video_ids": validated.dropped_video_ids[:20],
                 "dropped_segment_ids": validated.dropped_segment_ids[:20],
                 "coverage_label": coverage_label,
@@ -626,7 +581,7 @@ class PlaylistSynthesisService:
                 "video_cache_hits": video_cache_hits,
                 "status": "ready",
             },
-            provider_run_id=run.id,
+            provider_run_id=run_id,
             cache_key=cache_key,
             status="ready",
         )

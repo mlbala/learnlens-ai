@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request
 
-from app.api.deps import CsrfAuth, CurrentAuth, DbSession, SettingsDep
+from app.api.deps import CsrfAuth, CurrentAuth, DbSession, SettingsDep, llm_context
 from app.api.v1.schemas import (
     ChatMessageListResponse,
     ChatMessageOut,
@@ -180,13 +180,14 @@ async def post_message(
         )
     service = GroundedQaService(db, settings)
     try:
-        result = await service.ask(
-            thread_id=thread_id,
-            workspace_id=ctx.workspace.id,
-            question=body.question,
-            explanation_mode=mode,
-            actor_user_id=ctx.user.id,
-        )
+        async with llm_context(request, ctx, "chat", thread_id=thread_id):
+            result = await service.ask(
+                thread_id=thread_id,
+                workspace_id=ctx.workspace.id,
+                question=body.question,
+                explanation_mode=mode,
+                actor_user_id=ctx.user.id,
+            )
     except GroundedQaError as exc:
         _map_error(exc, request_id)
 

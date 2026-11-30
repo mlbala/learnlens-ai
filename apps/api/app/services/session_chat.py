@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.contracts import ModelRequest, TextModel
 from app.ai.errors import ProviderTemporarilyUnavailable
 from app.ai.factory import build_text_model
+from app.core.observability.llm_context import llm_operation
 from app.core.settings import Settings
 from app.db.models import ExternalEvidence, TranscriptSegment, Video
 from app.db.models.chat import ChatMessage, ChatThread
@@ -48,6 +49,7 @@ from app.services.session_review import (
     rejection_note,
     withheld_answer,
 )
+from app.services.usage import WorkspaceQuotaExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +244,8 @@ class SessionChatService:
         self._turn_input_tokens: int | None = None
         self._turn_review_reasons: list[str] = []
         self._turn_output_tokens: int | None = None
+        # Ids put on every lesson_chat.* ledger row of the current turn.
+        self._turn_ids: dict[str, uuid.UUID] = {}
 
     async def get_thread(
         self,
@@ -315,6 +319,31 @@ class SessionChatService:
         external_search: bool,
         answer: dict[str, Any] | None,
     ) -> StoredTurn:
+        try:
+            return await self._post_message(
+                workspace_id=workspace_id,
+                user_id=user_id,
+                video_id=video_id,
+                question=question,
+                explanation_mode=explanation_mode,
+                external_search=external_search,
+                answer=answer,
+            )
+        except WorkspaceQuotaExceeded as exc:
+            # A metered call took the workspace over its cap; the row is recorded.
+            raise SessionChatError(429, exc.code, exc.message) from exc
+
+    async def _post_message(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        user_id: uuid.UUID,
+        video_id: uuid.UUID,
+        question: str,
+        explanation_mode: str,
+        external_search: bool,
+        answer: dict[str, Any] | None,
+    ) -> StoredTurn:
         cleaned = question.strip()
         if not cleaned:
             raise SessionChatError(422, "INVALID_QUESTION", "A question is required.")
@@ -327,6 +356,7 @@ class SessionChatService:
             user_id=user_id,
             video_id=video_id,
         )
+        self._turn_ids = {"thread_id": thread.id, "video_id": video_id}
         prior = await self._messages.list_recent(
             thread_id=thread.id,
             workspace_id=workspace_id,
@@ -501,6 +531,28 @@ class SessionChatService:
         sources: list[SearchHitInput],
     ) -> tuple[ChatThread, EvidencePacket]:
         """Store this turn's search hits, index both origins, and decide the lanes."""
+        try:
+            return await self._retrieve(
+                workspace_id=workspace_id,
+                user_id=user_id,
+                video_id=video_id,
+                question=question,
+                external_search=external_search,
+                sources=sources,
+            )
+        except WorkspaceQuotaExceeded as exc:
+            raise SessionChatError(429, exc.code, exc.message) from exc
+
+    async def _retrieve(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        user_id: uuid.UUID,
+        video_id: uuid.UUID,
+        question: str,
+        external_search: bool,
+        sources: list[SearchHitInput],
+    ) -> tuple[ChatThread, EvidencePacket]:
         cleaned = question.strip()
         if not cleaned:
             raise SessionChatError(422, "INVALID_QUESTION", "A question is required.")
@@ -510,6 +562,7 @@ class SessionChatService:
             user_id=user_id,
             video_id=video_id,
         )
+        self._turn_ids = {"thread_id": thread.id, "video_id": video_id}
         await self._stamp_segments(
             workspace_id=workspace_id,
             video_id=video_id,
@@ -593,7 +646,7 @@ class SessionChatService:
             external_search=external_search,
             evidence_block=packet.prompt_block,
         )
-        payload = await self._complete(prompt)
+        payload = await self._complete(prompt, operation="lesson_chat.answer")
         structured = _structured_answer(payload, external_search=True)
         if not packet.video_covered:
             structured["lesson"] = [{"heading": ABSTAIN_HEADING, "body": ABSTAIN_BODY}]
@@ -653,7 +706,8 @@ class SessionChatService:
 
     async def _judge(self, request: ReviewRequest) -> ReviewVerdict:
         try:
-            model_verdict = await self._active_reviewer().review(request)
+            async with llm_operation("lesson_chat.review", **self._turn_ids):
+                model_verdict = await self._active_reviewer().review(request)
         except ReviewUnavailable:
             self._note_review_reasons(("unavailable",))
             raise
@@ -696,7 +750,10 @@ class SessionChatService:
             timings=timings,
         )
         try:
-            score = await judge.score(request)
+            async with llm_operation("lesson_chat.judge", **self._turn_ids):
+                score = await judge.score(request)
+        except WorkspaceQuotaExceeded:
+            raise
         except Exception as exc:
             logger.info("session_judge_skipped", extra={"error": type(exc).__name__})
             return
@@ -740,7 +797,7 @@ class SessionChatService:
         )
         shape = answer_shape(explanation_mode, blend=packet.decision == "blend")
         prompt = f"{prompt}\n\n{rejection_note(reasons)}\n\n{shape}"
-        payload = await self._complete(prompt)
+        payload = await self._complete(prompt, operation="lesson_chat.followup")
         structured = _structured_answer(payload, external_search=True)
         if not packet.video_covered:
             structured["lesson"] = [{"heading": ABSTAIN_HEADING, "body": ABSTAIN_BODY}]
@@ -758,25 +815,26 @@ class SessionChatService:
         )
         return {str(row.id): (row.start_ms, row.end_ms) for row in result.scalars().all()}
 
-    async def _complete(self, prompt: str) -> dict[str, Any]:
+    async def _complete(self, prompt: str, *, operation: str) -> dict[str, Any]:
         model = self._chat_model()
-        result = await model.generate_structured(
-            ModelRequest(
-                purpose="lesson_followup",
-                instructions=(
-                    "Return JSON with lesson and external arrays of heading and body. "
-                    "Lesson text is the video. Outside text is not the video. " + FOLLOWUP_RULE
-                ),
-                user_input=prompt,
-                evidence=[],
-                response_schema=LESSON_FOLLOWUP_SCHEMA,
-                # Room for four lesson sections plus up to four web paragraphs.
-                max_output_tokens=2048,
-                temperature=0.2,
-                timeout_seconds=30,
-                prompt_version="lesson-followup-v2",
+        async with llm_operation(operation, **self._turn_ids):
+            result = await model.generate_structured(
+                ModelRequest(
+                    purpose="lesson_followup",
+                    instructions=(
+                        "Return JSON with lesson and external arrays of heading and body. "
+                        "Lesson text is the video. Outside text is not the video. " + FOLLOWUP_RULE
+                    ),
+                    user_input=prompt,
+                    evidence=[],
+                    response_schema=LESSON_FOLLOWUP_SCHEMA,
+                    # Room for four lesson sections plus up to four web paragraphs.
+                    max_output_tokens=2048,
+                    temperature=0.2,
+                    timeout_seconds=30,
+                    prompt_version="lesson-followup-v2",
+                )
             )
-        )
         self._note_usage(result.usage)
         parsed = result.parsed if isinstance(result.parsed, dict) else {}
         return parsed

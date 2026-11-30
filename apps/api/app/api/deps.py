@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import Annotated
+from contextlib import AbstractAsyncContextManager
+from typing import Annotated, Any
 
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.errors import raise_api_error, unauthorized
+from app.core.observability.llm_context import LlmCallContext, llm_call_context
 from app.core.settings import Settings, get_settings
 from app.services.auth import AuthContext, AuthService
 
@@ -88,6 +90,27 @@ async def get_optional_auth(
     if not token:
         return None
     return await auth.resolve_access(token)
+
+
+def llm_context(
+    request: Request,
+    ctx: AuthContext,
+    operation: str,
+    **ids: Any,
+) -> AbstractAsyncContextManager[LlmCallContext]:
+    """Bill model calls in this route to the caller's workspace and user.
+
+    request_id / trace_id come from the tracing context bound by the request-id
+    middleware. Ledger rows go through the app's session factory on their own
+    sessions, so a rollback of the request transaction keeps them.
+    """
+    return llm_call_context(
+        workspace_id=ctx.workspace.id,
+        user_id=ctx.user.id,
+        operation=operation,
+        session_factory=getattr(request.app.state, "session_factory", None),
+        metadata=ids,
+    )
 
 
 # Re-export for route typing clarity

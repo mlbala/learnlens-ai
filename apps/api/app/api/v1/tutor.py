@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request
 
-from app.api.deps import CsrfAuth, CurrentAuth, DbSession, SettingsDep
+from app.api.deps import CsrfAuth, CurrentAuth, DbSession, SettingsDep, llm_context
 from app.api.v1.schemas import (
     ConceptEdgeOut,
     ConceptGraphResponse,
@@ -128,12 +128,13 @@ async def generate_deck(
 ) -> StudyDeckOut:
     service = TutorService(db, settings)
     try:
-        bundle = await service.generate_deck(
-            workspace_id=ctx.workspace.id,
-            user_id=ctx.user.id,
-            video_id=body.video_id,
-            presentation_language=body.presentation_language,
-        )
+        async with llm_context(request, ctx, "tutor", video_id=body.video_id):
+            bundle = await service.generate_deck(
+                workspace_id=ctx.workspace.id,
+                user_id=ctx.user.id,
+                video_id=body.video_id,
+                presentation_language=body.presentation_language,
+            )
     except TutorError as exc:
         _map_error(exc, getattr(request.state, "request_id", None))
         raise

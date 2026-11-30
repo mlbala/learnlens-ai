@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -13,10 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.contracts import ModelRequest, TextModel
 from app.ai.factory import build_text_model
+from app.ai.metering import ledger_id_of
+from app.core.observability.llm_context import llm_operation
 from app.core.settings import Settings
 from app.db.models import (
     Chapter,
-    ProviderRun,
     SourceAsset,
     Summary,
     TranscriptSegment,
@@ -40,7 +40,7 @@ from app.domain.summary_prompts import (
 )
 from app.domain.summary_schemas import SUMMARY_JSON_SCHEMA, SummaryKind
 from app.services.usage import WorkspaceQuotaExceeded
-from app.services.usage_ledger import UsageLedger, ledger_idempotency_key
+from app.services.usage_ledger import UsageLedger
 
 logger = logging.getLogger(__name__)
 
@@ -305,44 +305,12 @@ class SummarizationService:
             blocked=blocked_any,
         )
 
-    async def _record_run(
-        self,
-        *,
-        workspace_id: uuid.UUID,
-        provider: str,
-        model: str,
-        operation: str,
-        request_hash: str,
-        token_in: int | None,
-        token_out: int | None,
-        tokens_estimated: bool,
-        latency_ms: int,
-        status: str,
-        metadata_json: dict[str, Any],
-    ) -> ProviderRun:
-        """Ledger one summary call. Succeeded calls dedupe on the summary cache key."""
-        try:
-            return await self._ledger.record(
-                workspace_id=workspace_id,
-                provider=provider,
-                model=model,
-                operation=operation,
-                request_hash=request_hash,
-                prompt_version=prompt_version(),
-                token_in=token_in,
-                token_out=token_out,
-                tokens_estimated=tokens_estimated,
-                latency_ms=latency_ms,
-                status=status,
-                idempotency_key=(
-                    ledger_idempotency_key(workspace_id, operation, request_hash)
-                    if status == "succeeded"
-                    else None
-                ),
-                metadata_json=metadata_json,
-            )
-        except WorkspaceQuotaExceeded as exc:
-            raise SummarizationError(429, exc.code, exc.message) from exc
+    async def _annotate_run(
+        self, ledger_id: uuid.UUID | None, metadata_json: dict[str, Any]
+    ) -> uuid.UUID | None:
+        """The metered model wrote the call's row; add the summary's counts to it."""
+        await self._ledger.annotate(ledger_id, metadata_json)
+        return ledger_id
 
     async def _summarize_scope(
         self,
@@ -390,8 +358,6 @@ class SummarizationService:
         if cached is not None:
             return cached, 1, 0, cached.status == "blocked"
 
-        request_hash = cache_key
-        started = time.perf_counter()
         request = ModelRequest(
             purpose="video_summary" if scope_kind == "video" else f"{scope_kind}_summary",
             instructions=instructions_for(summary_kind, scope=scope_kind),
@@ -433,7 +399,11 @@ class SummarizationService:
             )
 
         try:
-            result = await model.generate_structured(request)
+            async with llm_operation(f"summary:{scope_kind}:{summary_kind.value}"):
+                result = await model.generate_structured(request)
+        except WorkspaceQuotaExceeded as exc:
+            # The metered model recorded the call; the result is not used.
+            raise SummarizationError(429, exc.code, exc.message) from exc
         except Exception as exc:  # noqa: BLE001 — map to safe failure
             logger.warning(
                 "summary_provider_failed",
@@ -443,18 +413,9 @@ class SummarizationService:
                     "error_type": type(exc).__name__,
                 },
             )
-            run = await self._record_run(
-                workspace_id=workspace_id,
-                provider=model.provider,
-                model=model.model,
-                operation=f"summary:{scope_kind}:{summary_kind.value}",
-                request_hash=request_hash,
-                token_in=None,
-                token_out=None,
-                tokens_estimated=False,
-                latency_ms=int((time.perf_counter() - started) * 1000),
-                status="failed",
-                metadata_json={"error_kind": type(exc).__name__},
+            run_id = await self._annotate_run(
+                ledger_id_of(exc),
+                {"error_kind": type(exc).__name__},
             )
             row = await self._summaries.upsert(
                 workspace_id=workspace_id,
@@ -471,7 +432,7 @@ class SummarizationService:
                     "origin": "error",
                 },
                 coverage_json={"status": "failed"},
-                provider_run_id=run.id,
+                provider_run_id=run_id,
                 cache_key=cache_key,
                 status="failed",
             )
@@ -499,19 +460,9 @@ class SummarizationService:
                 packet,
             )
 
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        run = await self._record_run(
-            workspace_id=workspace_id,
-            provider=result.usage.provider,
-            model=result.usage.model,
-            operation=f"summary:{scope_kind}:{summary_kind.value}",
-            request_hash=request_hash,
-            token_in=result.usage.input_tokens,
-            token_out=result.usage.output_tokens,
-            tokens_estimated=result.usage.tokens_estimated,
-            latency_ms=latency_ms,
-            status="succeeded",
-            metadata_json={
+        run_id = await self._annotate_run(
+            result.usage.ledger_id,
+            {
                 "dropped_citation_ids": validated.dropped_citation_ids[:20],
                 "blocked_unsupported": validated.blocked_unsupported,
             },
@@ -543,7 +494,7 @@ class SummarizationService:
                 "evidence_in_prompt": len(prompt_ids),
                 "status": status,
             },
-            provider_run_id=run.id,
+            provider_run_id=run_id,
             cache_key=cache_key,
             status=status,
         )

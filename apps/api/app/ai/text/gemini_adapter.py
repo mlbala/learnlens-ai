@@ -83,34 +83,25 @@ class GeminiTextAdapter:
         except Exception as exc:  # noqa: BLE001
             raise map_sdk_exception(exc, provider=self.provider) from exc
 
+        usage = _usage(response, model=self.model)
         text = _gemini_text(response)
-        if not text:
-            raise ProviderResponseInvalid(
-                "Provider returned blank structured output.",
+        try:
+            if not text:
+                raise ProviderResponseInvalid(
+                    "Provider returned blank structured output.",
+                    provider=self.provider,
+                    details={"error_kind": "blank_json"},
+                )
+            parsed = validate_against_schema(
+                extract_json_object(text),
+                request.response_schema,
                 provider=self.provider,
-                details={"error_kind": "blank_json"},
             )
-        parsed = validate_against_schema(
-            extract_json_object(text),
-            request.response_schema,
-            provider=self.provider,
-        )
-        usage_meta = getattr(response, "usage_metadata", None)
-        return ModelResult(
-            parsed=parsed,
-            usage=ModelUsage(
-                input_tokens=getattr(usage_meta, "prompt_token_count", None)
-                if usage_meta
-                else None,
-                output_tokens=getattr(usage_meta, "candidates_token_count", None)
-                if usage_meta
-                else None,
-                provider=self.provider,
-                model=self.model,
-                request_id=getattr(response, "response_id", None),
-            ),
-            raw_text=text,
-        )
+        except ProviderResponseInvalid as exc:
+            # The malformed response was billed; retry adds these tokens to the total.
+            exc.usage = usage  # type: ignore[attr-defined]
+            raise
+        return ModelResult(parsed=parsed, usage=usage, raw_text=text)
 
     async def _generate(self, prompt: str, request: ModelRequest) -> Any:
         import asyncio
@@ -149,3 +140,22 @@ def _gemini_text(response: Any) -> str:
             if isinstance(part_text, str) and part_text.strip():
                 return part_text
     return ""
+
+
+def _usage(response: Any, *, model: str) -> ModelUsage:
+    """usage_metadata counts, including cached context and thinking tokens."""
+    meta = getattr(response, "usage_metadata", None)
+
+    def count(name: str) -> int | None:
+        value = getattr(meta, name, None) if meta is not None else None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    return ModelUsage(
+        input_tokens=count("prompt_token_count"),
+        output_tokens=count("candidates_token_count"),
+        provider=GeminiTextAdapter.provider,
+        model=model,
+        request_id=getattr(response, "response_id", None),
+        cached_tokens=count("cached_content_token_count"),
+        thinking_tokens=count("thoughts_token_count"),
+    )

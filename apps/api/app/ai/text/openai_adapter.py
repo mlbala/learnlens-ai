@@ -83,30 +83,25 @@ class OpenAITextAdapter:
         except Exception as exc:  # noqa: BLE001 — mapped to typed ProviderError
             raise map_sdk_exception(exc, provider=self.provider) from exc
 
+        usage = _usage(response, model=self.model)
         text = _response_text(response)
-        if not text:
-            raise ProviderResponseInvalid(
-                "Provider returned blank structured output.",
+        try:
+            if not text:
+                raise ProviderResponseInvalid(
+                    "Provider returned blank structured output.",
+                    provider=self.provider,
+                    details={"error_kind": "blank_json"},
+                )
+            parsed = validate_against_schema(
+                extract_json_object(text),
+                request.response_schema,
                 provider=self.provider,
-                details={"error_kind": "blank_json"},
             )
-        parsed = validate_against_schema(
-            extract_json_object(text),
-            request.response_schema,
-            provider=self.provider,
-        )
-        usage = getattr(response, "usage", None)
-        return ModelResult(
-            parsed=parsed,
-            usage=ModelUsage(
-                input_tokens=getattr(usage, "input_tokens", None) if usage else None,
-                output_tokens=getattr(usage, "output_tokens", None) if usage else None,
-                provider=self.provider,
-                model=self.model,
-                request_id=getattr(response, "id", None),
-            ),
-            raw_text=text,
-        )
+        except ProviderResponseInvalid as exc:
+            # The malformed response was billed; retry adds these tokens to the total.
+            exc.usage = usage  # type: ignore[attr-defined]
+            raise
+        return ModelResult(parsed=parsed, usage=usage, raw_text=text)
 
     async def health(self) -> dict[str, str]:
         return {"status": "configured", "provider": self.provider, "model": self.model}
@@ -126,3 +121,23 @@ def _response_text(response: Any) -> str:
             elif isinstance(content, dict) and isinstance(content.get("text"), str):
                 chunks.append(content["text"])
     return "".join(chunks)
+
+
+def _usage(response: Any, *, model: str) -> ModelUsage:
+    """Responses API usage, including cached input and reasoning output tokens."""
+    usage = getattr(response, "usage", None)
+    input_details = getattr(usage, "input_tokens_details", None) if usage else None
+    output_details = getattr(usage, "output_tokens_details", None) if usage else None
+    return ModelUsage(
+        input_tokens=_int_or_none(getattr(usage, "input_tokens", None)) if usage else None,
+        output_tokens=_int_or_none(getattr(usage, "output_tokens", None)) if usage else None,
+        provider=OpenAITextAdapter.provider,
+        model=model,
+        request_id=getattr(response, "id", None),
+        cached_tokens=_int_or_none(getattr(input_details, "cached_tokens", None)),
+        thinking_tokens=_int_or_none(getattr(output_details, "reasoning_tokens", None)),
+    )
+
+
+def _int_or_none(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None

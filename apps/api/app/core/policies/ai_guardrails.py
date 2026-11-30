@@ -318,16 +318,24 @@ class GuardedTextModel:
         )
         current = prepared
         regenerations = 0
+        provider_attempts = 0
         while True:
             result = await self._inner.generate_structured(current)
+            provider_attempts += max(1, int(getattr(result.usage, "attempts", 1) or 1))
             if (
                 regenerations < self._max_regen_loops
                 and AiGuardrails.output_blocked(result)
             ):
                 regenerations += 1
+                # Each try went through the inner (metered) model, so each is its own
+                # ledger row; the log line counts provider attempts behind both tries.
                 logger.info(
                     "ai_output_regen_loop",
-                    extra={"attempt": regenerations, "purpose": prepared.purpose},
+                    extra={
+                        "attempt": regenerations,
+                        "purpose": prepared.purpose,
+                        "provider_attempts": provider_attempts,
+                    },
                 )
                 current = ModelRequest(
                     purpose=prepared.purpose,

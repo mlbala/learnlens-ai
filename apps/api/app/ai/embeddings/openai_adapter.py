@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.ai.allowlist import embedding_profile_id
-from app.ai.contracts import ModelCapabilities
+from app.ai.contracts import EmbeddingResult, EmbeddingUsage, ModelCapabilities
 from app.ai.embeddings.validate import assert_vector
 from app.ai.errors import ProviderConfigurationError
 from app.ai.retry import with_bounded_retry
@@ -52,19 +52,22 @@ class OpenAIEmbeddingAdapter:
     def dimensions(self) -> int:
         return self._dimensions
 
-    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        async def _once() -> list[list[float]]:
+    async def embed_documents_with_usage(self, texts: list[str]) -> EmbeddingResult:
+        async def _once() -> EmbeddingResult:
             return await self._embed(texts)
 
         return await with_bounded_retry(
             _once, max_retries=self.max_retries, provider=self.provider
         )
 
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return (await self.embed_documents_with_usage(texts)).vectors
+
     async def embed_query(self, text: str) -> list[float]:
         vectors = await self.embed_documents([text])
         return vectors[0]
 
-    async def _embed(self, texts: list[str]) -> list[list[float]]:
+    async def _embed(self, texts: list[str]) -> EmbeddingResult:
         try:
             response = await self._client.embeddings.create(
                 model=self.model,
@@ -84,7 +87,7 @@ class OpenAIEmbeddingAdapter:
             raise map_sdk_exception(exc, provider=self.provider) from exc
 
         data = sorted(getattr(response, "data", []), key=lambda row: getattr(row, "index", 0))
-        return [
+        vectors = [
             assert_vector(
                 list(getattr(row, "embedding", [])),
                 expected_dimensions=self._dimensions,
@@ -92,6 +95,20 @@ class OpenAIEmbeddingAdapter:
             )
             for row in data
         ]
+        usage = getattr(response, "usage", None)
+        prompt_tokens = getattr(usage, "prompt_tokens", None) if usage is not None else None
+        return EmbeddingResult(
+            vectors=vectors,
+            usage=EmbeddingUsage(
+                provider=self.provider,
+                model=self.model,
+                input_tokens=(
+                    prompt_tokens
+                    if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool)
+                    else None
+                ),
+            ),
+        )
 
     async def health(self) -> dict[str, str]:
         return {

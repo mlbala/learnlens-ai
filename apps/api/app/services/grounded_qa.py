@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.contracts import EmbeddingModel, ModelRequest, TextModel
 from app.ai.factory import build_embedding_model, build_text_model
+from app.core.observability.llm_context import llm_operation
 from app.core.policies.ai_guardrails import AiGuardrailError, AiGuardrails
 from app.core.policies.audit_policy import AuditRecord, get_audit_policy
 from app.core.policies.output_policy import OutputPolicy
@@ -21,7 +21,6 @@ from app.core.settings import Settings
 from app.db.models import SourceAsset, Video
 from app.db.models.chat import ChatMessage, ChatThread, MessageCitation
 from app.db.repositories import (
-    ProviderRunRepository,
     SourceAssetRepository,
     TranscriptSegmentRepository,
     VideoRepository,
@@ -57,7 +56,7 @@ from app.retrieval.profile import active_embedding_profile
 from app.retrieval.query import HybridQueryService
 from app.retrieval.scope import ScopeKind, resolve_authorized_video_ids
 from app.services.usage import UsageService, WorkspaceQuotaExceeded
-from app.services.usage_ledger import UsageLedger, ledger_idempotency_key
+from app.services.usage_ledger import UsageLedger
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +120,6 @@ class GroundedQaService:
         self._videos = VideoRepository(session)
         self._assets = SourceAssetRepository(session)
         self._segments = TranscriptSegmentRepository(session)
-        self._runs = ProviderRunRepository(session)
         self._text = text_model
         self._embed = embedding_model
         self._query = query_service
@@ -288,10 +286,13 @@ class GroundedQaService:
                 raise GroundedQaError(404, "NOT_FOUND", "Resource not found.") from exc
             raise
 
-        search = await self._query_service().search_authorized(
-            authorized=authorized,
-            query_text=question_clean,
-        )
+        try:
+            search = await self._query_service().search_authorized(
+                authorized=authorized,
+                query_text=question_clean,
+            )
+        except WorkspaceQuotaExceeded as exc:
+            raise GroundedQaError(429, exc.code, exc.message) from exc
         packet = await self._hydrate_evidence(
             workspace_id=workspace_id,
             scope_kind=authorized.scope_kind,
@@ -332,31 +333,33 @@ class GroundedQaService:
         ]
         evidence_blob = wrap_evidence_items(evidence_items)
         model = self._text_model()
-        started = time.perf_counter()
         try:
-            result = await model.generate_structured(
-                ModelRequest(
-                    purpose="grounded_qa",
-                    instructions=instructions_for(
-                        explanation_mode,
-                        scope=f"{authorized.scope_kind}",
-                    ),
-                    user_input=(
-                        f"{user_input_for(question=question_clean, mode=explanation_mode)}"
-                        f"\n\n{evidence_blob}"
-                    ),
-                    evidence=evidence_items,
-                    response_schema=GROUNDED_QA_JSON_SCHEMA,
-                    max_output_tokens=min(self._settings.ai_max_output_tokens, 1800),
-                    temperature=0.0,
-                    timeout_seconds=self._settings.ai_request_timeout_seconds,
-                    prompt_version=prompt_version(),
+            async with llm_operation("grounded_qa", thread_id=thread_id):
+                result = await model.generate_structured(
+                    ModelRequest(
+                        purpose="grounded_qa",
+                        instructions=instructions_for(
+                            explanation_mode,
+                            scope=f"{authorized.scope_kind}",
+                        ),
+                        user_input=(
+                            f"{user_input_for(question=question_clean, mode=explanation_mode)}"
+                            f"\n\n{evidence_blob}"
+                        ),
+                        evidence=evidence_items,
+                        response_schema=GROUNDED_QA_JSON_SCHEMA,
+                        max_output_tokens=min(self._settings.ai_max_output_tokens, 1800),
+                        temperature=0.0,
+                        timeout_seconds=self._settings.ai_request_timeout_seconds,
+                        prompt_version=prompt_version(),
+                    )
                 )
-            )
         except AiGuardrailError as exc:
             status = 413 if "TOO_LARGE" in exc.code else 422
             raise GroundedQaError(status, exc.code, exc.message) from exc
-        latency_ms = int((time.perf_counter() - started) * 1000)
+        except WorkspaceQuotaExceeded as exc:
+            # The metered model recorded the call; the result is not used.
+            raise GroundedQaError(429, exc.code, exc.message) from exc
         # OutputPolicy: strip unsafe URLs / minimize PII before citation membership checks.
         sanitized_payload = OutputPolicy.sanitize_payload_strings(
             result.parsed if isinstance(result.parsed, dict) else {}
@@ -383,41 +386,20 @@ class GroundedQaService:
             explanation_mode.value,
             sorted(packet.allowed_segment_ids),
         )
-        # Exactly-once spend effect via request_hash: cache hits skip ledger increment.
-        existing_run = await self._runs.find_by_request_hash(
-            workspace_id=workspace_id,
-            request_hash=req_hash,
+        # The metered model wrote this call's ledger row; add the QA counts to it.
+        ledger_id = result.usage.ledger_id
+        await UsageLedger(self._session, self._settings).annotate(
+            ledger_id,
+            {
+                "scope_kind": authorized.scope_kind,
+                "hit_count": len(search.hits),
+                "evidence_count": len(packet.allowed_segment_ids),
+                "dropped_citation_ids": validated.dropped_citation_ids[:20],
+                "refused": validated.refused,
+                # Candidate IDs/scores only — no raw transcript in routine telemetry.
+                "retrieval": self._query_service().result_telemetry(search),
+            },
         )
-        if existing_run is not None:
-            run = existing_run
-        else:
-            try:
-                run = await UsageLedger(self._session, self._settings).record(
-                    workspace_id=workspace_id,
-                    user_id=actor_user_id,
-                    provider=result.usage.provider,
-                    model=result.usage.model,
-                    operation="grounded_qa",
-                    request_hash=req_hash,
-                    prompt_version=prompt_version(),
-                    token_in=result.usage.input_tokens,
-                    token_out=result.usage.output_tokens,
-                    tokens_estimated=result.usage.tokens_estimated,
-                    latency_ms=latency_ms,
-                    status="succeeded",
-                    idempotency_key=ledger_idempotency_key(workspace_id, "grounded_qa", req_hash),
-                    metadata_json={
-                        "scope_kind": authorized.scope_kind,
-                        "hit_count": len(search.hits),
-                        "evidence_count": len(packet.allowed_segment_ids),
-                        "dropped_citation_ids": validated.dropped_citation_ids[:20],
-                        "refused": validated.refused,
-                        # Candidate IDs/scores only — no raw transcript in routine telemetry.
-                        "retrieval": self._query_service().result_telemetry(search),
-                    },
-                )
-            except WorkspaceQuotaExceeded as exc:
-                raise GroundedQaError(429, exc.code, exc.message) from exc
         return await self._persist_answer(
             thread=thread,
             user_message=user_msg,
@@ -425,7 +407,7 @@ class GroundedQaService:
             explanation_mode=explanation_mode,
             validated=validated,
             packet=packet,
-            provider_run_id=run.id,
+            provider_run_id=ledger_id,
             request_hash=req_hash,
         )
 
