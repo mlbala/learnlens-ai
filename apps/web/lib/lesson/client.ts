@@ -28,6 +28,9 @@ import { getLibraryClient, resolveLibraryMode } from "@/lib/library/client";
 
 export type LessonClientMode = "fixture" | "api";
 
+/** Shown when the web server refuses a paid answer because the session is gone. */
+const SIGN_IN_AGAIN = "Sign in again to build or ask about lessons.";
+
 export interface LessonClient {
   readonly mode: LessonClientMode;
   getLessonBundle(videoId: string): Promise<LessonBundle>;
@@ -190,7 +193,17 @@ export class FixtureLessonClient implements LessonClient {
   }): Promise<PostChatResult> {
     try {
       const videoId = input.videoId || fixtureThreadScope(input.threadId);
-      const video = videoId ? await getLibraryClient().getVideo(videoId).catch(() => null) : null;
+      const video = videoId
+        ? await getLibraryClient()
+            .getVideo(videoId)
+            .catch((err: { status?: number; requestId?: string }) => {
+              // A lost session must not fall back to an offline answer.
+              if (err?.status === 401) {
+                throw new LessonApiError(401, "AUTH_REQUIRED", SIGN_IN_AGAIN, err.requestId);
+              }
+              return null;
+            })
+        : null;
       const lesson = video?.metadata_json?.gemini_lesson as
         | { transcript?: string; summary?: string; key_points?: string[] }
         | undefined;
@@ -242,9 +255,20 @@ export class FixtureLessonClient implements LessonClient {
             externalSearch: Boolean(input.externalSearch),
           }),
         });
-        const body = (await res.json().catch(() => null)) as { answer?: string; error?: string } | null;
+        const body = (await res.json().catch(() => null)) as {
+          answer?: string;
+          error?: string | { code?: string; message?: string };
+        } | null;
         if (!res.ok || !body?.answer) {
-          throw new LessonApiError(res.status || 502, "GEMINI_ASK_FAILED", body?.error || "Gemini could not answer.");
+          const error = body?.error;
+          if (error && typeof error === "object") {
+            throw new LessonApiError(
+              res.status || 502,
+              error.code ?? "GEMINI_ASK_FAILED",
+              error.message || "Gemini could not answer.",
+            );
+          }
+          throw new LessonApiError(res.status || 502, "GEMINI_ASK_FAILED", error || "Gemini could not answer.");
         }
         return appendFixtureExchange({
           threadId: input.threadId,

@@ -11,6 +11,12 @@ import {
   shouldTryNextModel,
 } from "@/lib/lesson/gemini-models";
 
+// These tests cover the model chain. The session gate is covered in gemini-route-auth.test.ts.
+vi.mock("@/lib/server/learning-api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/server/learning-api")>()),
+  requireLearningSession: async () => ({ ok: true, jar: new Map(), setCookies: [] }),
+}));
+
 const LISTED = [
   "gemini-2.5-flash",
   "gemini-2.5-flash-lite",

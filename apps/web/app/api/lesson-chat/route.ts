@@ -2,7 +2,12 @@ import { NextResponse } from "next/server";
 
 import { askGeminiLesson } from "@/lib/lesson/gemini-ask";
 import { VIDEO_DOES_NOT_COVER, type PromptEvidence } from "@/lib/lesson/model-prompt";
-import { proxyLearningApi } from "@/lib/server/learning-api";
+import {
+  proxyLearningApi,
+  requireLearningSession,
+  withSessionCookies,
+  type LearningSession,
+} from "@/lib/server/learning-api";
 import { buildSearchPlan } from "@/lib/search/search-plan";
 import { searchTopicSources, type TopicSource } from "@/lib/search/topic-sources";
 import type { TutorAnswer } from "@/lib/lesson/answer";
@@ -22,6 +27,14 @@ type LessonChatBody = {
 };
 
 export async function POST(request: Request) {
+  // No Gemini or search call until the API confirms a signed-in session for this request.
+  const session = await requireLearningSession(request);
+  if (!session.ok) return session.response;
+  const verified: LearningSession = { jar: session.jar, setCookies: session.setCookies };
+  return withSessionCookies(await answerQuestion(request, verified), verified);
+}
+
+async function answerQuestion(request: Request, session: LearningSession): Promise<NextResponse> {
   const payload = (await request.json().catch(() => null)) as LessonChatBody | null;
   const videoId = payload?.videoId ?? "";
   const question = payload?.question?.trim() || "";
@@ -46,6 +59,7 @@ export async function POST(request: Request) {
     {
       method: "POST",
       body: JSON.stringify({ external_search: externalSearch }),
+      session,
     },
   );
   if (!prepare.ok) return prepare;
@@ -61,6 +75,7 @@ export async function POST(request: Request) {
         external_search: externalSearch,
         sources: externalSearch ? searchHits(found) : [],
       }),
+      session,
     },
   );
   const packet = (await retrieved.clone().json().catch(() => null)) as RetrievePacket | null;
@@ -134,6 +149,7 @@ export async function POST(request: Request) {
           : {}),
       },
     }),
+    session,
   });
   copyCookies(retrieved, saved);
   return saved;

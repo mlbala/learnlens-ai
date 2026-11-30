@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { lessonModelChain, listGeminiModels, shouldTryNextModel } from "@/lib/lesson/gemini-models";
 import { LESSON_PROMPT, readLesson } from "@/lib/lesson/lesson-reply";
+import { requireLearningSession, withSessionCookies } from "@/lib/server/learning-api";
 
 export const maxDuration = 180;
 
@@ -85,6 +86,13 @@ function logBuild(videoId: string, attempts: Attempt[], model: string | null): v
 }
 
 export async function POST(request: Request) {
+  // No Gemini call until the API confirms a signed-in session for this request.
+  const session = await requireLearningSession(request);
+  if (!session.ok) return session.response;
+  return withSessionCookies(await buildLesson(request), session);
+}
+
+async function buildLesson(request: Request): Promise<NextResponse> {
   const started = Date.now();
   const apiKey = runtimeEnv("GEMINI_API_KEY");
   const configured = runtimeEnv("AI_CHAT_MODEL");

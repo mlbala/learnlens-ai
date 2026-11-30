@@ -151,6 +151,28 @@ function detailToVideo(body: SavedLessonDetail): VideoRecord {
   };
 }
 
+/** Shown when the web server refuses a paid lesson build because the session is gone. */
+const SIGN_IN_AGAIN = "Sign in again to build or ask about lessons.";
+
+/** `/api/gemini-lesson` answers with a plain string error, or `{ code, message }` when signed out. */
+function lessonBuildError(
+  status: number,
+  error: string | { code?: string; message?: string } | undefined,
+): LibraryApiError {
+  if (error && typeof error === "object") {
+    return new LibraryApiError(
+      status,
+      error.code ?? "GEMINI_LESSON_FAILED",
+      error.message || "Gemini could not build a lesson from this video.",
+    );
+  }
+  return new LibraryApiError(
+    status,
+    "GEMINI_LESSON_FAILED",
+    error || "Gemini could not build a lesson from this video.",
+  );
+}
+
 async function readLibraryError(res: Response, fallback: string): Promise<LibraryApiError> {
   const body = (await res.json().catch(() => null)) as {
     error?: { code?: string; message?: string; request_id?: string };
@@ -371,7 +393,12 @@ export class FixtureLibraryClient implements LibraryClient {
 
     const videoId = parsed.value.kind === "video" ? parsed.value.videoId : "";
     if (!this.seedDemo) {
-      await this.refreshSavedLessons();
+      await this.refreshSavedLessons().catch((err: unknown) => {
+        if (err instanceof LibraryApiError && err.status === 401) {
+          throw new LibraryApiError(401, "AUTH_REQUIRED", SIGN_IN_AGAIN, err.requestId);
+        }
+        throw err;
+      });
     }
     let existing = this.videos.find((v) => v.youtube_video_id === videoId);
     let created = false;
@@ -399,18 +426,14 @@ export class FixtureLibraryClient implements LibraryClient {
           body: JSON.stringify({ videoId }),
         });
         const lessonBody = (await lessonRes.json().catch(() => null)) as {
-          error?: string;
+          error?: string | { code?: string; message?: string };
           title?: string;
           summary?: string;
           key_points?: string[];
           transcript?: string;
         } | null;
         if (!lessonRes.ok) {
-          throw new LibraryApiError(
-            lessonRes.status,
-            "GEMINI_LESSON_FAILED",
-            lessonBody?.error || "Gemini could not build a lesson from this video.",
-          );
+          throw lessonBuildError(lessonRes.status, lessonBody?.error);
         }
         title = toLessonTitle(lessonBody?.title || "");
         if (!title) {
