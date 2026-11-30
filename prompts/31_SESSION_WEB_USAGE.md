@@ -68,6 +68,13 @@ Lesson builds are likely the largest Gemini cost. After this session, each of th
    The Gemini call's `max_output_tokens` (or the value the route already sends) is the reservation's output bound.
 5. **Move the API key out of the URL.** `gemini-ask.ts` and `search-plan.ts` still put `?key=` in the Gemini URL. Send it as the `x-goog-api-key` header, as `gemini-lesson` already does.
 6. **CI.** Pass a dummy `INTERNAL_USAGE_TOKEN` in the test jobs. Add the new web test file to the web safety-tests step.
+7. **Set up the token yourself. The operator will not do it.**
+   - Generate one value with `openssl rand -hex 32`. Never print it, echo it, log it, or commit it.
+   - Find how each process loads its environment: the API (`make dev`), the web dev server, and both compose files. Write the same value as `INTERNAL_USAGE_TOKEN` into every gitignored env file those processes read (for example the root `.env`, and `apps/web/.env.local` if the web dev server reads that). If a file already has the key, keep its value.
+   - Add `INTERNAL_USAGE_TOKEN: ${INTERNAL_USAGE_TOKEN:-}` to the `api` and `web` services in `compose.yaml` and `compose.prod.yaml`.
+   - Confirm `git check-ignore` covers every file you wrote the value to.
+   - Prove the API and web will see the same value by comparing the first 8 characters of each side's `sha256` (print only those 8). Do not print the value.
+   - If you find a hosted deployment config (Vercel, Render, Fly, or similar), do not try to change it. List the exact variable the operator must add there.
 
 ## Out of scope
 Moving the Gemini calls into FastAPI; dashboard changes (session 14); per-user caps; free providers; changing models, prompts, or the model chain.
@@ -96,4 +103,4 @@ Reply with:
 - risks
 - a suggested commit message
 
-Remind the operator to set `INTERNAL_USAGE_TOKEN` to the same random value in the API and web environments. Then follow the `AGENTS.md` git flow: commit on `dev` with the repo's git user and no assistant attribution, push, merge to `main` as "Merge branch 'dev'", and push `main`. Stop.
+Also list which env files now hold `INTERNAL_USAGE_TOKEN` (names only), and give the matching hash prefix. Then follow the `AGENTS.md` git flow: commit on `dev` with the repo's git user and no assistant attribution, push, merge to `main` as "Merge branch 'dev'", and push `main`. Stop.
