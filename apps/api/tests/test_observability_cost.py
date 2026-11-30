@@ -20,7 +20,9 @@ from app.core.observability.circuit_breaker import (
 )
 from app.core.observability.cost import (
     COST_ESTIMATE_VERSION,
+    PRICE_TABLE,
     estimate_provider_cost,
+    load_price_table,
 )
 from app.core.observability.dead_letter import evaluate_retry
 from app.core.observability.error_taxonomy import classify_error
@@ -40,6 +42,7 @@ from app.db.models.usage import UsageLimit
 from app.db.seed import seed_fixture_video
 from app.services.usage import UsageService, current_period
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -140,9 +143,118 @@ def test_cost_estimate_is_versioned_and_fake_is_zero() -> None:
         provider="fake", model="fake-chat-v1", token_in=1000, token_out=500
     )
     assert est.is_estimate is True
-    assert est.estimate_version == COST_ESTIMATE_VERSION
+    assert est.estimate_version == COST_ESTIMATE_VERSION == PRICE_TABLE.version
     assert est.estimate_usd == 0.0
-    assert "not live" in est.disclaimer.lower()
+    assert est.price_status == "free"
+    assert est.disclaimer == (
+        f"Estimated from list prices (version {PRICE_TABLE.version}). Not your provider invoice."
+    )
+
+
+def test_priced_model_matches_hand_calculation_from_price_file() -> None:
+    price = PRICE_TABLE.token_price("openai", "gpt-4o-mini")
+    assert price is not None
+    est = estimate_provider_cost(
+        provider="openai",
+        model="gpt-4o-mini",
+        token_in=10_000,
+        token_out=2_000,
+        token_cached=4_000,
+    )
+    assert price.cached_input_per_mtok is not None
+    expected = (
+        6_000 * float(price.input_per_mtok)
+        + 4_000 * float(price.cached_input_per_mtok)
+        + 2_000 * float(price.output_per_mtok)
+    ) / 1_000_000
+    assert est.price_status == "priced"
+    assert est.price_version == PRICE_TABLE.version
+    assert est.estimate_usd == pytest.approx(expected)
+
+
+def test_cached_tokens_use_input_rate_without_cached_price() -> None:
+    price = PRICE_TABLE.token_price("openai", "text-embedding-3-small")
+    assert price is not None and price.cached_input_per_mtok is None
+    with_cache = estimate_provider_cost(
+        provider="openai",
+        model="text-embedding-3-small",
+        token_in=1_000_000,
+        token_out=0,
+        token_cached=500_000,
+    )
+    assert with_cache.estimate_usd == pytest.approx(float(price.input_per_mtok))
+
+
+def test_thinking_tokens_price_at_output_rate_when_unset() -> None:
+    price = PRICE_TABLE.token_price("deepseek", "deepseek-v4-pro")
+    assert price is not None and price.thinking_per_mtok is None
+    est = estimate_provider_cost(
+        provider="deepseek",
+        model="deepseek-v4-pro",
+        token_in=0,
+        token_out=1_000_000,
+        token_thinking=1_000_000,
+    )
+    assert est.estimate_usd == pytest.approx(2 * float(price.output_per_mtok))
+    assert est.total_tokens == 2_000_000
+
+
+def test_unknown_model_of_known_provider_falls_back_to_priciest() -> None:
+    priciest = PRICE_TABLE.priciest_token_model("openai")
+    assert priciest is not None
+    assert all(
+        (m.output_per_mtok, m.input_per_mtok) <= priciest.rank()
+        for m in PRICE_TABLE.token_models
+        if m.provider == "openai"
+    )
+    est = estimate_provider_cost(
+        provider="openai", model="gpt-unknown-x", token_in=1_000_000, token_out=1_000_000
+    )
+    assert est.price_status == "fallback"
+    assert est.estimate_usd == pytest.approx(
+        float(priciest.input_per_mtok + priciest.output_per_mtok)
+    )
+
+
+def test_unknown_provider_is_unpriced_and_logs_once(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="app.core.observability.cost"):
+        est = estimate_provider_cost(
+            provider="mystery", model="m-1", token_in=100, token_out=50
+        )
+    assert est.price_status == "unpriced"
+    assert est.estimate_usd is None
+    assert est.total_tokens == 150
+    records = [r for r in caplog.records if r.getMessage() == "cost_unpriced_provider"]
+    assert len(records) == 1
+    assert records[0].provider == "mystery"  # type: ignore[attr-defined]
+    assert records[0].model == "m-1"  # type: ignore[attr-defined]
+
+
+def test_per_request_price_for_web_search() -> None:
+    price = PRICE_TABLE.request_price("tavily", "search_basic")
+    assert price is not None
+    est = estimate_provider_cost(
+        provider="tavily", model="search_basic", token_in=None, token_out=None, unit_count=3
+    )
+    assert est.price_status == "priced"
+    assert est.estimate_usd == pytest.approx(3 * float(price.usd_per_request))
+
+
+def test_every_real_price_has_a_source() -> None:
+    for entry in (*PRICE_TABLE.token_models, *PRICE_TABLE.per_request):
+        if entry.provider == "fake":
+            continue
+        assert entry.source_url and entry.source_url.startswith("https://")
+        assert entry.verified_on is not None
+
+
+def test_malformed_price_file_fails_to_load(tmp_path: Path) -> None:
+    bad = tmp_path / "prices.json"
+    bad.write_text('{"version": "x", "currency": "USD", "token_models": [{"provider": "openai"}]}')
+    with pytest.raises(ValidationError):
+        load_price_table(bad)
+    with pytest.raises(FileNotFoundError):
+        load_price_table(tmp_path / "missing.json")
 
 
 def test_error_taxonomy_marks_provider_outage_actionable() -> None:
@@ -197,7 +309,16 @@ def test_usage_endpoint_labels_estimates(client: TestClient) -> None:
     body = res.json()
     assert body["estimated_cost"]["is_estimate"] is True
     assert body["estimated_cost"]["estimate_version"] == COST_ESTIMATE_VERSION
-    assert "not live" in body["estimated_cost"]["disclaimer"].lower()
+    assert body["estimated_cost"]["estimate_version"] == PRICE_TABLE.version
+    assert "not your provider invoice" in body["estimated_cost"]["disclaimer"].lower()
+    assert set(body) >= {"period", "counts", "quotas", "estimated_cost"}
+    assert set(body["counts"]) == {
+        "jobs_used",
+        "tokens_used",
+        "requests_used",
+        "provider_runs",
+        "jobs_by_status",
+    }
     assert "quotas" in body
     assert body["period"] == current_period()
 
@@ -229,41 +350,6 @@ def test_workspace_quota_blocks_jobs(client: TestClient, settings: Settings) -> 
         "WORKSPACE_JOB_QUOTA_EXCEEDED",
         "USAGE_QUOTA_EXCEEDED",
     }
-
-
-def test_repeated_provider_effect_key_does_not_double_spend(client: TestClient) -> None:
-    body = _register(client, "double-spend@example.com")
-    workspace_id = uuid.UUID(body["workspace"]["id"])
-
-    async def _run() -> tuple[float, float]:
-        async with client.app.state.session_factory() as session:
-            svc = UsageService(session, client.app.state.settings)
-            seen: set[str] = set()
-            await svc.record_provider_usage(
-                workspace_id,
-                token_in=100,
-                token_out=50,
-                estimate_usd=0.01,
-                effect_key="hash-1",
-                seen_effect_keys=seen,
-            )
-            first = float((await svc._row(workspace_id)).estimated_spend_usd)
-            again = await svc.record_provider_usage(
-                workspace_id,
-                token_in=100,
-                token_out=50,
-                estimate_usd=0.01,
-                effect_key="hash-1",
-                seen_effect_keys=seen,
-            )
-            assert again is False
-            second = float((await svc._row(workspace_id)).estimated_spend_usd)
-            await session.commit()
-            return first, second
-
-    first, second = anyio.run(_run)
-    assert first == pytest.approx(0.01)
-    assert second == pytest.approx(0.01)
 
 
 def test_idempotent_transcript_replay_does_not_double_job_count(

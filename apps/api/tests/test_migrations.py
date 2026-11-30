@@ -37,7 +37,7 @@ def test_alembic_offline_sql_generation() -> None:
     assert rev is not None
     assert "users" in (rev.doc or "users") or rev.revision == "20261118_0001"
     head = scripts.get_current_head()
-    assert head == "20261123_0013"
+    assert head == "20261130_0014"
     summaries_rev = scripts.get_revision("20261120_0003")
     assert summaries_rev is not None
     assert summaries_rev.down_revision == "20261119_0002"
@@ -71,6 +71,9 @@ def test_alembic_offline_sql_generation() -> None:
     pinned_rev = scripts.get_revision("20261123_0013")
     assert pinned_rev is not None
     assert pinned_rev.down_revision == "20261122_0012"
+    ledger_rev = scripts.get_revision("20261130_0014")
+    assert ledger_rev is not None
+    assert ledger_rev.down_revision == "20261123_0013"
 
 
 @pytest.mark.integration

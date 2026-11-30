@@ -14,10 +14,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.contracts import ModelRequest, TextModel
 from app.ai.factory import build_text_model
 from app.core.settings import Settings
-from app.db.models import Chapter, SourceAsset, Summary, TranscriptSegment, Video
+from app.db.models import (
+    Chapter,
+    ProviderRun,
+    SourceAsset,
+    Summary,
+    TranscriptSegment,
+    Video,
+)
 from app.db.repositories import (
     ChapterRepository,
-    ProviderRunRepository,
     SourceAssetRepository,
     SummaryRepository,
     TranscriptSegmentRepository,
@@ -33,6 +39,8 @@ from app.domain.summary_prompts import (
     wrap_evidence_items,
 )
 from app.domain.summary_schemas import SUMMARY_JSON_SCHEMA, SummaryKind
+from app.services.usage import WorkspaceQuotaExceeded
+from app.services.usage_ledger import UsageLedger, ledger_idempotency_key
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +102,7 @@ class SummarizationService:
         self._segments = TranscriptSegmentRepository(session)
         self._chapters = ChapterRepository(session)
         self._summaries = SummaryRepository(session)
-        self._runs = ProviderRunRepository(session)
+        self._ledger = UsageLedger(session, settings)
         self._text = text_model
 
     def _model(self) -> TextModel:
@@ -297,6 +305,45 @@ class SummarizationService:
             blocked=blocked_any,
         )
 
+    async def _record_run(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        provider: str,
+        model: str,
+        operation: str,
+        request_hash: str,
+        token_in: int | None,
+        token_out: int | None,
+        tokens_estimated: bool,
+        latency_ms: int,
+        status: str,
+        metadata_json: dict[str, Any],
+    ) -> ProviderRun:
+        """Ledger one summary call. Succeeded calls dedupe on the summary cache key."""
+        try:
+            return await self._ledger.record(
+                workspace_id=workspace_id,
+                provider=provider,
+                model=model,
+                operation=operation,
+                request_hash=request_hash,
+                prompt_version=prompt_version(),
+                token_in=token_in,
+                token_out=token_out,
+                tokens_estimated=tokens_estimated,
+                latency_ms=latency_ms,
+                status=status,
+                idempotency_key=(
+                    ledger_idempotency_key(workspace_id, operation, request_hash)
+                    if status == "succeeded"
+                    else None
+                ),
+                metadata_json=metadata_json,
+            )
+        except WorkspaceQuotaExceeded as exc:
+            raise SummarizationError(429, exc.code, exc.message) from exc
+
     async def _summarize_scope(
         self,
         *,
@@ -396,15 +443,15 @@ class SummarizationService:
                     "error_type": type(exc).__name__,
                 },
             )
-            run = await self._runs.create(
+            run = await self._record_run(
                 workspace_id=workspace_id,
                 provider=model.provider,
                 model=model.model,
                 operation=f"summary:{scope_kind}:{summary_kind.value}",
                 request_hash=request_hash,
-                prompt_version=prompt_version(),
                 token_in=None,
                 token_out=None,
+                tokens_estimated=False,
                 latency_ms=int((time.perf_counter() - started) * 1000),
                 status="failed",
                 metadata_json={"error_kind": type(exc).__name__},
@@ -453,19 +500,18 @@ class SummarizationService:
             )
 
         latency_ms = int((time.perf_counter() - started) * 1000)
-        run = await self._runs.create(
+        run = await self._record_run(
             workspace_id=workspace_id,
             provider=result.usage.provider,
             model=result.usage.model,
             operation=f"summary:{scope_kind}:{summary_kind.value}",
             request_hash=request_hash,
-            prompt_version=prompt_version(),
             token_in=result.usage.input_tokens,
             token_out=result.usage.output_tokens,
+            tokens_estimated=result.usage.tokens_estimated,
             latency_ms=latency_ms,
             status="succeeded",
             metadata_json={
-                "tokens_estimated": result.usage.tokens_estimated,
                 "dropped_citation_ids": validated.dropped_citation_ids[:20],
                 "blocked_unsupported": validated.blocked_unsupported,
             },

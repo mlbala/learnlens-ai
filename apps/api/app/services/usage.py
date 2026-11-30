@@ -135,44 +135,6 @@ class UsageService:
         row.requests_used += 1
         await self._session.flush()
 
-    async def record_provider_usage(
-        self,
-        workspace_id: uuid.UUID,
-        *,
-        token_in: int | None,
-        token_out: int | None,
-        estimate_usd: float,
-        effect_key: str | None = None,
-        seen_effect_keys: set[str] | None = None,
-    ) -> bool:
-        """
-        Record token/spend usage. Returns False if `effect_key` was already applied
-        (exactly-once *effect* via unique key — not exactly-once execution).
-        """
-        if effect_key and seen_effect_keys is not None:
-            if effect_key in seen_effect_keys:
-                return False
-            seen_effect_keys.add(effect_key)
-
-        row = await self._row(workspace_id)
-        tokens = max(0, int(token_in or 0)) + max(0, int(token_out or 0))
-        if row.tokens_used + tokens > row.tokens_cap:
-            raise WorkspaceQuotaExceeded(
-                "WORKSPACE_TOKEN_QUOTA_EXCEEDED",
-                "Workspace token quota exceeded for this period.",
-            )
-        projected = row.estimated_spend_usd + Decimal(str(estimate_usd))
-        if projected > row.spend_cap_usd:
-            raise WorkspaceQuotaExceeded(
-                "WORKSPACE_SPEND_QUOTA_EXCEEDED",
-                "Workspace estimated spend cap reached for this period.",
-            )
-        row.tokens_used += tokens
-        row.estimated_spend_usd = projected
-        row.requests_used += 1
-        await self._session.flush()
-        return True
-
     async def snapshot(
         self,
         workspace_id: uuid.UUID,
