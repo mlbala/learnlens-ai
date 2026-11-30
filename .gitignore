@@ -47,3 +47,6 @@ artifacts/
 # npm
 npm-debug.log*
 package-lock.json.bak
+
+# Claude Code personal settings
+.claude/settings.local.json

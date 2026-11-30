@@ -10,7 +10,7 @@ After this session:
 - a guarded live check confirms every paid path writes ledger rows
 
 ## Locked contract
-- Reconciliation reads **files the operator downloads**: the OpenAI usage/costs CSV export, the Google Cloud Billing BigQuery or CSV export filtered to the Gemini API, the DeepSeek usage export, and the Tavily usage CSV. It never calls a billing API, and it needs no billing credentials.
+- Reconciliation reads **billing export files**: the OpenAI usage/costs CSV export, the Google Cloud Billing CSV export filtered to the Gemini API, the DeepSeek usage export, and the Tavily usage CSV. The reconcile code never calls a billing API and needs no billing credentials. You fetch the files yourself in step 5. The operator will not download them.
 - Reconciliation compares totals by day, provider, and model across all workspaces. It is an operator tool, not a user feature. It reads the ledger with the existing `DATABASE_URL`.
 - The live check spends real money, so it refuses unless `ALLOW_PAID_SMOKE=1`, like `make provider-smoke`. It runs one small call per paid path and prints the cost.
 - Neither tool prints prompt, answer, or transcript text, or API keys.
@@ -37,11 +37,23 @@ After this session:
    - one summary
    - one lesson-chat question with web search on
    - one embedding index of a two-chunk fixture transcript
-   - one web lesson build of a short public video the operator passes as `VIDEO_URL`
+   - one web lesson build of `VIDEO_URL`. If it is not set, pick the shortest video already imported in the dev workspace. If there is none, ask the operator for one.
    - one `gemini-ask`
 
    It then prints the ledger rows by `request_id`, the operation names, the tokens, and the cost. It fails if any expected operation has no row.
-4. **Runbook.** In `docs/08_DEVOPS_OBSERVABILITY_COST.md`, add a "Cost tracking" section covering:
+5. **Fetch the real exports yourself.** After steps 1–4 pass their tests, get last month's usage export from each provider whose key is set in `.env`:
+   - If a browser tool is available (Claude in Chrome, or the desktop app's built-in browser), load its skill first. Then open each provider's usage or billing page in the operator's signed-in browser and download the usage export for the period into `artifacts/billing/<period>/`, which is gitignored:
+     - OpenAI: platform usage
+     - Google: Cloud Billing reports, filtered to the Generative Language API
+     - DeepSeek: platform usage
+     - Tavily: dashboard usage
+   - Ask once, before starting, for permission to open these billing pages.
+   - Only view and download. Never change billing settings, payment methods, limits, or keys, and never buy anything.
+   - If a page asks for sign-in, 2FA, or a CAPTCHA, stop and ask the operator to finish it, then continue.
+   - If no browser tool is available, or a provider has no export the reconcile code can read, skip that provider and report it as "not reconciled" with the reason. Do not fail the session for it.
+
+   Then run `make reconcile-costs` on the files you got.
+6. **Runbook.** In `docs/08_DEVOPS_OBSERVABILITY_COST.md`, add a "Cost tracking" section covering:
    - where the ledger lives
    - how prices are updated (edit `model_prices.json`, bump `version`, run `make check-prices`)
    - how to download each billing export and run `make reconcile-costs`
@@ -59,15 +71,15 @@ Calling vendor billing APIs; invoicing or charging users; changing caps; new UI.
 - Neither tool prints text content or keys (asserted on captured output in tests).
 
 ## Tests
-Add `apps/api/tests/test_reconcile_costs.py` and `apps/api/tests/test_check_prices.py`. Run `make lint`, `make typecheck`, `make test`, and `npm run test --workspace=@learnlens/web`. Run `make cost-smoke` only if the operator says to.
+Add `apps/api/tests/test_reconcile_costs.py` and `apps/api/tests/test_check_prices.py`. Run `make lint`, `make typecheck`, `make test`, and `npm run test --workspace=@learnlens/web`. Run `ALLOW_PAID_SMOKE=1 make cost-smoke` exactly once, only if the operator's command for this session authorizes it. Stop it if the printed running cost passes the cap the operator gave.
 
 ## Done means
 Reply with:
 - what you implemented
 - the files changed
 - the test results with counts
-- the `make cost-smoke` output, if the operator ran it
-- the drift found, if the operator supplied real exports
+- the `make cost-smoke` output and its total cost
+- the drift table from the real exports, plus any provider marked "not reconciled" and why
 - risks
 - a suggested commit message
 
