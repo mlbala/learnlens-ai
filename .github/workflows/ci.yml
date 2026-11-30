@@ -128,6 +128,7 @@ jobs:
           npm run test --workspace=@learnlens/web -- \
             tests/signed-out.test.ts \
             tests/learner-controls-proxy.test.ts \
+            tests/gemini-route-auth.test.ts \
             tests/lesson-controls.test.tsx \
             tests/video-detail-gemini.test.tsx
 

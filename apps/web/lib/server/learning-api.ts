@@ -113,20 +113,90 @@ async function refreshSession(jar: CookieJar): Promise<string[]> {
   return response.ok ? lines : [];
 }
 
-export async function proxyLearningApi(
+const SESSION_REQUIRED_MESSAGE = "Sign in again to build or ask about lessons.";
+
+function sessionRequired(setCookies: string[] = []): NextResponse {
+  const response = NextResponse.json(
+    { error: { code: "AUTH_REQUIRED", message: SESSION_REQUIRED_MESSAGE } },
+    { status: 401 },
+  );
+  for (const cookie of setCookies) response.headers.append("set-cookie", cookie);
+  return response;
+}
+
+function apiUnavailable(): NextResponse {
+  return NextResponse.json(
+    { error: { code: "API_UNAVAILABLE", message: "The lesson history service is unavailable." } },
+    { status: 503 },
+  );
+}
+
+/** A session the FastAPI API has confirmed with `GET /api/v1/me` for this request. */
+export type LearningSession = { jar: CookieJar; setCookies: string[] };
+
+async function fetchMe(jar: CookieJar): Promise<number> {
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/me`, {
+    method: "GET",
+    headers: { accept: "application/json", cookie: serializeJar(jar) },
+    cache: "no-store",
+  });
+  return response.status;
+}
+
+/**
+ * Confirm a signed-in session before any paid provider call.
+ * Cookie presence alone is never trusted: only a 200 from `/api/v1/me`, after at most one refresh.
+ * Fails closed with 503 when the API cannot be reached.
+ */
+export async function requireLearningSession(
   request: Request,
-  path: string,
-  init: { method: string; body?: string },
-): Promise<NextResponse> {
+): Promise<
+  | { ok: true; jar: CookieJar; setCookies: string[] }
+  | { ok: false; response: NextResponse }
+> {
   const jar = parseCookieHeader(request.headers.get("cookie"));
   let setCookies: string[] = [];
   try {
     setCookies = await ensureWorkspace(jar);
+    if (!jar.has("ll_access") && !jar.has("ll_refresh")) {
+      return { ok: false, response: sessionRequired(setCookies) };
+    }
+    let status = await fetchMe(jar);
+    if (status === 401) {
+      const refreshed = await refreshSession(jar);
+      if (refreshed.length === 0) return { ok: false, response: sessionRequired(setCookies) };
+      setCookies = [...setCookies, ...refreshed];
+      status = await fetchMe(jar);
+    }
+    if (status >= 500) return { ok: false, response: apiUnavailable() };
+    if (status !== 200) return { ok: false, response: sessionRequired(setCookies) };
   } catch {
-    return NextResponse.json(
-      { error: { code: "API_UNAVAILABLE", message: "The lesson history service is unavailable." } },
-      { status: 503 },
-    );
+    return { ok: false, response: apiUnavailable() };
+  }
+  return { ok: true, jar, setCookies };
+}
+
+/** Append a verified session's login or refresh cookies to the response sent to the browser. */
+export function withSessionCookies<T extends Response>(response: T, session: LearningSession): T {
+  for (const cookie of session.setCookies) response.headers.append("set-cookie", cookie);
+  return response;
+}
+
+export async function proxyLearningApi(
+  request: Request,
+  path: string,
+  init: { method: string; body?: string; session?: LearningSession },
+): Promise<NextResponse> {
+  // A verified session's jar holds any rotated refresh token; the request header may be stale.
+  // Its login or refresh cookies are the caller's to forward (see withSessionCookies).
+  const jar = init.session ? init.session.jar : parseCookieHeader(request.headers.get("cookie"));
+  let setCookies: string[] = [];
+  if (!init.session) {
+    try {
+      setCookies = await ensureWorkspace(jar);
+    } catch {
+      return apiUnavailable();
+    }
   }
   if (!jar.has("ll_access")) {
     return NextResponse.json(
@@ -158,17 +228,19 @@ export async function proxyLearningApi(
     upstream = await send();
     if (upstream.status === 401) {
       const refreshed = await refreshSession(jar);
-      setCookies = [...setCookies, ...refreshed];
-      if (refreshed.length === 0) {
-        setCookies = [...setCookies, ...(await ensureWorkspace(jar))];
+      if (init.session) {
+        // The route forwards the shared session's cookies once, on its final response.
+        init.session.setCookies.push(...refreshed);
+      } else {
+        setCookies = [...setCookies, ...refreshed];
+        if (refreshed.length === 0) {
+          setCookies = [...setCookies, ...(await ensureWorkspace(jar))];
+        }
       }
       if (jar.has("ll_access")) upstream = await send();
     }
   } catch {
-    return NextResponse.json(
-      { error: { code: "API_UNAVAILABLE", message: "The lesson history service is unavailable." } },
-      { status: 503 },
-    );
+    return apiUnavailable();
   }
 
   let response: NextResponse;
