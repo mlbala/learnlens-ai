@@ -20,7 +20,7 @@ from app.db.models.tutor import (
     StudyItem,
     TutorPreference,
 )
-from app.db.models.usage import UsageLimit
+from app.db.models.usage import UsageLimit, UsageReservation
 
 __all__ = [
     "User",
@@ -44,6 +44,7 @@ __all__ = [
     "AuditEvent",
     "ExternalEvidence",
     "UsageLimit",
+    "UsageReservation",
     "MediaAsset",
     "MediaFrame",
     "Concept",

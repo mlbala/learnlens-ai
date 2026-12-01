@@ -197,6 +197,7 @@ def estimate_provider_cost(
     token_thinking: int | None = None,
     unit_count: int | None = None,
     table: PriceTable | None = None,
+    warn_unpriced: bool = True,
 ) -> CostEstimate:
     """
     Price one provider call from the price file.
@@ -233,10 +234,11 @@ def estimate_provider_cost(
             usd = _token_cost(fallback_tokens, tin=tin, tout=tout, cached=cached, thinking=thinking)
         else:
             status, usd = "unpriced", None
-            logger.warning(
-                "cost_unpriced_provider",
-                extra={"provider": provider, "model": model},
-            )
+            if warn_unpriced:
+                logger.warning(
+                    "cost_unpriced_provider",
+                    extra={"provider": provider, "model": model},
+                )
 
     return CostEstimate(
         estimate_usd=None if usd is None else float(round(usd, 8)),

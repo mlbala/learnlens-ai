@@ -24,7 +24,7 @@ from app.api.v1 import (
     videos_router,
 )
 from app.core.api_abuse import ApiAbuseMiddleware
-from app.core.errors import http_exception_handler
+from app.core.errors import http_exception_handler, quota_exceeded_handler
 from app.core.observability import configure_circuit_breaker, configure_structured_logging
 from app.core.observability.db_stats import install_db_stats
 from app.core.policies.ai_guardrails import configure_ai_guardrails
@@ -36,6 +36,7 @@ from app.core.request_id import RequestIdMiddleware
 from app.core.security_headers import SecurityHeadersMiddleware
 from app.core.settings import Settings, get_settings
 from app.db.session import create_engine, create_session_factory
+from app.services.usage import WorkspaceQuotaExceeded
 
 
 @asynccontextmanager
@@ -132,6 +133,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(SecurityHeadersMiddleware, settings=settings)
     app.add_middleware(RequestIdMiddleware)
     app.add_exception_handler(HTTPException, http_exception_handler)
+    app.add_exception_handler(WorkspaceQuotaExceeded, quota_exceeded_handler)
 
     app.include_router(health_router)
     app.include_router(auth_router)

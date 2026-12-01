@@ -200,7 +200,7 @@ class TutorService:
             raise TutorError(status, exc.code, exc.message) from exc
         except WorkspaceQuotaExceeded as exc:
             # The metered model recorded the call; the result is not used.
-            raise TutorError(429, exc.code, exc.message) from exc
+            raise TutorError(exc.status_code, exc.code, exc.message) from exc
         payload = result.parsed if isinstance(result.parsed, dict) else {}
 
         try:

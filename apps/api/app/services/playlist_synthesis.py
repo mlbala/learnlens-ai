@@ -481,7 +481,7 @@ class PlaylistSynthesisService:
             provider_calls = 1
         except WorkspaceQuotaExceeded as exc:
             # The metered model recorded the call; the result is not used.
-            raise PlaylistSynthesisError(429, exc.code, exc.message) from exc
+            raise PlaylistSynthesisError(exc.status_code, exc.code, exc.message) from exc
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "playlist_synthesis_provider_failed",

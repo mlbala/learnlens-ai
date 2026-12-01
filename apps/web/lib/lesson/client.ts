@@ -31,6 +31,16 @@ export type LessonClientMode = "fixture" | "api";
 /** Shown when the web server refuses a paid answer because the session is gone. */
 const SIGN_IN_AGAIN = "Sign in again to build or ask about lessons.";
 
+/** Shown when the API refuses a call that could pass the workspace's monthly AI budget. */
+export const BUDGET_MESSAGE = "This workspace has used its AI budget for this month.";
+const BUDGET_CODES = new Set(["WORKSPACE_SPEND_QUOTA_EXCEEDED", "WORKSPACE_TOKEN_QUOTA_EXCEEDED"]);
+
+/** The message to show for an API error: the budget sentence for a budget refusal. */
+export function lessonErrorMessage(code: string | undefined, message: string | undefined, fallback: string): string {
+  if (code && BUDGET_CODES.has(code)) return BUDGET_MESSAGE;
+  return message || fallback;
+}
+
 export interface LessonClient {
   readonly mode: LessonClientMode;
   getLessonBundle(videoId: string): Promise<LessonBundle>;
@@ -232,7 +242,7 @@ export class FixtureLessonClient implements LessonClient {
           throw new LessonApiError(
             res.status || 502,
             body?.error?.code ?? "GEMINI_ASK_FAILED",
-            body?.error?.message ?? "Gemini could not answer.",
+            lessonErrorMessage(body?.error?.code, body?.error?.message, "Gemini could not answer."),
           );
         }
         return {
@@ -316,7 +326,7 @@ export class HttpLessonClient implements LessonClient {
       throw new LessonApiError(
         res.status,
         err?.code ?? "HTTP_ERROR",
-        err?.message ?? `Request failed (${res.status})`,
+        lessonErrorMessage(err?.code, err?.message, `Request failed (${res.status})`),
         err?.request_id,
       );
     }

@@ -511,8 +511,12 @@ def test_summaries_now_count_tokens_and_spend(
     ]
     assert priced and all(r.price_status == "priced" for r in priced)
     assert all(r.tokens_estimated for r in priced)
-    # One row per model call, written by the metering layer (no service-level key).
-    assert all(r.idempotency_key is None and r.status == "succeeded" for r in priced)
+    # One row per model call, written by the metering layer: keyed by its budget
+    # reservation (session 12), never by a service-level key.
+    assert all(
+        (r.idempotency_key or "").startswith("reservation:") and r.status == "succeeded"
+        for r in priced
+    )
 
     # Re-running hits the summary cache: no new calls and no added usage.
     anyio.run(_run)

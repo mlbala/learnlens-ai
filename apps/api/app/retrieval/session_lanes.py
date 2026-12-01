@@ -15,6 +15,7 @@ from app.retrieval.thresholds import (
     VIDEO_COVERAGE_THRESHOLD,
     VIDEO_PASSAGE_LIMIT,
 )
+from app.services.usage import WorkspaceQuotaExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +234,8 @@ async def rank_lane(
             scored = await _model_rank(text_model, question, passages)
             if origin == ORIGIN_VIDEO and best_score(scored) < threshold:
                 scored = await _rescore(text_model, question, passages, scored)
+    except WorkspaceQuotaExceeded:
+        raise  # out of budget: stop the turn instead of falling back
     except Exception:
         logger.info(
             "session_rerank_lexical_fallback",
@@ -256,6 +259,8 @@ async def _rescore(
     """
     try:
         second = await _model_rank(text_model, question, passages)
+    except WorkspaceQuotaExceeded:
+        raise
     except Exception:
         logger.info("session_rerank_rescore_failed")
         return first

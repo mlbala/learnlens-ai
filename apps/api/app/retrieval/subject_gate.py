@@ -19,6 +19,7 @@ from typing import Any, Protocol
 from app.ai.contracts import ModelRequest, TextModel
 from app.db.models import Video
 from app.retrieval.session_lanes import LanePassage
+from app.services.usage import WorkspaceQuotaExceeded
 
 SUBJECT_SAME = "same"
 SUBJECT_RELATED = "related"
@@ -199,6 +200,8 @@ async def gate_by_subject(
     )
     try:
         judged = await gate.classify(subject=subject, question=question, passages=passages)
+    except WorkspaceQuotaExceeded:
+        raise  # out of budget: stop the turn instead of falling back
     except Exception as exc:  # noqa: BLE001 — fall back, never fail the turn
         logger.info(
             "session_subject_gate_lexical_fallback",
