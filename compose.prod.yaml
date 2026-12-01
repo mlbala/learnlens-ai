@@ -54,6 +54,8 @@ services:
       # Prefer one-shot migrate service; keep 0 here to avoid race on multi-replica.
       RUN_MIGRATIONS: "0"
       ALLOW_TEST_SEED: "false"
+      # Shared with the web service for metering its Gemini/Tavily calls (session 13).
+      INTERNAL_USAGE_TOKEN: ${INTERNAL_USAGE_TOKEN:-}
     ports:
       - "${API_PORT:-8000}:8000"
     healthcheck:
@@ -113,6 +115,8 @@ services:
     environment:
       API_INTERNAL_URL: ${API_INTERNAL_URL:-http://api:8000}
       NODE_ENV: production
+      # Same value as the api service; server-side only, never NEXT_PUBLIC_.
+      INTERNAL_USAGE_TOKEN: ${INTERNAL_USAGE_TOKEN:-}
     ports:
       - "${WEB_PORT:-3000}:3000"
     healthcheck:

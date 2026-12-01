@@ -8,6 +8,7 @@ import {
   withSessionCookies,
   type LearningSession,
 } from "@/lib/server/learning-api";
+import { createUsageMeter, refusalResponse, type UsageMeter } from "@/lib/server/usage";
 import { buildSearchPlan } from "@/lib/search/search-plan";
 import { searchTopicSources, type TopicSource } from "@/lib/search/topic-sources";
 import type { TutorAnswer } from "@/lib/lesson/answer";
@@ -46,13 +47,22 @@ async function answerQuestion(request: Request, session: LearningSession): Promi
     );
   }
   const externalSearch = Boolean(payload?.externalSearch);
-  const plan = externalSearch
-    ? await buildSearchPlan({
-        title: payload?.title || "",
-        summary: transcript.slice(0, 6_000),
-        question,
-      })
+  // Each paid call (search plan, Tavily, answer) is reserved before it runs and settled after.
+  // A refused reservation stops the route with the budget message (or 503 when the API is down).
+  const meter = createUsageMeter(session);
+  const drafted = externalSearch
+    ? await buildSearchPlan(
+        {
+          title: payload?.title || "",
+          summary: transcript.slice(0, 6_000),
+          question,
+        },
+        { meter },
+      )
     : null;
+  if (meter.refused) return refusalResponse(meter.refused);
+  // The plan is stored with the answer; its token counts are already settled, not stored.
+  const plan = drafted ? withoutUsage(drafted) : null;
   const prepare = await proxyLearningApi(
     request,
     `/api/v1/lesson-chat/videos/${videoId}/prepare`,
@@ -64,7 +74,10 @@ async function answerQuestion(request: Request, session: LearningSession): Promi
   );
   if (!prepare.ok) return prepare;
   const prepared = (await prepare.json().catch(() => null)) as { packed_history?: string } | null;
-  const found = plan?.accepted ? await searchTopicSources(plan.queries[0] || question) : [];
+  const found = plan?.accepted
+    ? await searchTopicSources(plan.queries[0] || question, { meter })
+    : [];
+  if (meter.refused) return refusalResponse(meter.refused);
   const retrieved = await proxyLearningApi(
     request,
     `/api/v1/lesson-chat/videos/${videoId}/retrieve`,
@@ -91,7 +104,9 @@ async function answerQuestion(request: Request, session: LearningSession): Promi
     packet,
     evidence,
     found,
+    meter,
   });
+  if (meter.refused) return refusalResponse(meter.refused);
   if (plan && answer.ok) answer.answer.web_search = plan;
   if (!answer.ok) {
     const busy = answer.error === "Gemini is busy.";
@@ -202,6 +217,7 @@ async function lessonAnswer(input: {
   packet: RetrievePacket;
   evidence: PromptEvidence[];
   found: TopicSource[];
+  meter: UsageMeter;
 }): Promise<{ ok: true; answer: TutorAnswer } | { ok: false; status: number; error: string }> {
   const blend = input.packet.decision === "blend";
   if (input.packet.decision === "abstain") {
@@ -242,7 +258,7 @@ async function lessonAnswer(input: {
     packedHistory: input.packedHistory,
     evidence: input.evidence,
     knownSources,
-  });
+  }, { meter: input.meter });
   if (!asked.ok) return asked;
   const lesson = input.packet.video_covered
     ? asked.answer.lesson
@@ -256,6 +272,11 @@ async function lessonAnswer(input: {
       sources: blend ? asked.answer.sources : [],
     },
   };
+}
+
+function withoutUsage<T extends { usage?: unknown }>(drafted: T): Omit<T, "usage"> {
+  const { usage: _usage, ...plan } = drafted;
+  return plan;
 }
 
 function copyCookies(from: NextResponse, to: NextResponse) {

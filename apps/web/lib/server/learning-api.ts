@@ -182,6 +182,44 @@ export function withSessionCookies<T extends Response>(response: T, session: Lea
   return response;
 }
 
+/**
+ * POST JSON to the API as a verified session: its cookies and CSRF token, plus `headers`.
+ * On a 401 it refreshes once and retries; refreshed cookies join the session's cookies,
+ * which the route forwards once on its final response. Throws when the API is unreachable.
+ */
+export async function postAsSession(
+  session: LearningSession,
+  path: string,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Promise<Response> {
+  const send = () => {
+    const sent: Record<string, string> = {
+      ...headers,
+      accept: "application/json",
+      "content-type": "application/json",
+      cookie: serializeJar(session.jar),
+    };
+    const token = csrfToken(session.jar);
+    if (token) sent["x-csrf-token"] = token;
+    return fetch(`${getApiBaseUrl()}${path}`, {
+      method: "POST",
+      headers: sent,
+      body: JSON.stringify(body),
+      cache: "no-store",
+    });
+  };
+  let response = await send();
+  if (response.status === 401) {
+    const refreshed = await refreshSession(session.jar);
+    if (refreshed.length > 0) {
+      session.setCookies.push(...refreshed);
+      response = await send();
+    }
+  }
+  return response;
+}
+
 export async function proxyLearningApi(
   request: Request,
   path: string,

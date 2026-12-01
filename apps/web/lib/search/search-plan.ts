@@ -1,3 +1,14 @@
+import {
+  estimateTokens,
+  readGeminiUsage,
+  safeRequestId,
+  thrownStatus,
+  usageEvent,
+  type GeminiUsage,
+  type UsageMeter,
+  type UsageStatus,
+} from "@/lib/server/usage";
+
 export type SearchPlan = {
   queries: string[];
   keywords: string[];
@@ -103,13 +114,16 @@ export function validateSearchPlan(input: {
   };
 }
 
-async function draftWithGemini(input: {
-  title: string;
-  summary: string;
-  question: string;
-}): Promise<{ queries: string[]; keywords: string[] } | null> {
+const PLAN_OUTPUT_TOKENS = 400;
+
+type Drafted = { draft: { queries: string[]; keywords: string[] } | null; usage: GeminiUsage | null };
+
+async function draftWithGemini(
+  input: { title: string; summary: string; question: string },
+  meter?: UsageMeter,
+): Promise<Drafted> {
   const apiKey = runtimeEnv("GEMINI_API_KEY");
-  if (!apiKey) return null;
+  if (!apiKey) return { draft: null, usage: null };
   const configured = runtimeEnv("AI_CHAT_MODEL");
   const model = /gemini-2\.5|gemini-2\.0|gemini-1\./i.test(configured)
     ? "gemini-3.5-flash-lite"
@@ -122,52 +136,100 @@ async function draftWithGemini(input: {
     `Lesson: ${input.summary.slice(0, 2_000)}`,
     `Question: ${input.question.slice(0, 500)}`,
   ].join("\n");
+  // A refused reservation skips the Gemini draft; the route answers with the refusal.
+  const reservationId = meter
+    ? await meter.reserve({
+        operation: "web.search_plan",
+        provider: "gemini",
+        model,
+        est_input_tokens: estimateTokens(prompt),
+        max_output_tokens: PLAN_OUTPUT_TOKENS,
+      })
+    : null;
+  if (meter && !reservationId) return { draft: null, usage: null };
+  const started = Date.now();
+  let status: UsageStatus = "failed";
+  let usage: GeminiUsage | null = null;
+  let requestId: string | undefined;
   try {
+    // Key in a header, not the URL, so it stays out of request logs.
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.1, responseMimeType: "application/json", maxOutputTokens: 400 },
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+            maxOutputTokens: PLAN_OUTPUT_TOKENS,
+          },
         }),
         signal: AbortSignal.timeout(8_000),
       },
     );
-    if (!res.ok) return null;
     const body = (await res.json().catch(() => null)) as {
       candidates?: { content?: { parts?: { text?: string }[] } }[];
+      responseId?: string;
     } | null;
+    status = res.ok ? "succeeded" : "failed";
+    usage = readGeminiUsage(body);
+    requestId = safeRequestId(body?.responseId);
+    if (!res.ok) return { draft: null, usage };
     const text = body?.candidates?.[0]?.content?.parts?.map((part) => part.text || "").join("") || "";
     const parsed = JSON.parse(text) as { queries?: unknown; keywords?: unknown };
     const queries = Array.isArray(parsed.queries) ? parsed.queries.map((item) => String(item)) : [];
     const keywords = Array.isArray(parsed.keywords) ? parsed.keywords.map((item) => String(item)) : [];
-    if (queries.length === 0 && keywords.length === 0) return null;
-    return { queries, keywords };
-  } catch {
-    return null;
+    if (queries.length === 0 && keywords.length === 0) return { draft: null, usage };
+    return { draft: { queries, keywords }, usage };
+  } catch (error) {
+    // A reply that is not JSON still had a response; only a thrown fetch has no usage.
+    if (!usage && status === "failed") status = thrownStatus(error);
+    return { draft: null, usage };
+  } finally {
+    if (meter && reservationId) {
+      await meter.settle(reservationId, [
+        usageEvent({
+          provider: "gemini",
+          model,
+          operation: "web.search_plan",
+          attempt: 1,
+          status,
+          latencyMs: Date.now() - started,
+          usage,
+          requestId,
+        }),
+      ]);
+    }
   }
 }
 
-export async function buildSearchPlan(input: {
-  title: string;
-  summary: string;
-  question: string;
-}): Promise<SearchPlan> {
-  const drafted = await draftWithGemini(input);
+/**
+ * Search terms for a question, drafted by Gemini when it can and checked against the lesson.
+ * `usage` is the Gemini draft's token counts (null when it did not run or got none back).
+ * With a `meter`, the draft is reserved before and settled after; a refusal skips it.
+ */
+export async function buildSearchPlan(
+  input: {
+    title: string;
+    summary: string;
+    question: string;
+  },
+  options: { meter?: UsageMeter } = {},
+): Promise<SearchPlan & { usage?: GeminiUsage | null }> {
+  const { draft: drafted, usage } = await draftWithGemini(input, options.meter);
   const local = proposeSearchTerms(input);
   const scored = [drafted, local]
     .filter((candidate): candidate is { queries: string[]; keywords: string[] } => candidate !== null)
     .map((candidate) => validateSearchPlan({ ...input, ...candidate }));
   scored.sort((left, right) => Number(right.accepted) - Number(left.accepted) || right.score - left.score);
-  return (
-    scored[0] ?? {
-      queries: [],
-      keywords: [],
-      score: 0,
-      accepted: false,
-      note: REJECTED_NOTE,
-    }
-  );
+  const plan = scored[0] ?? {
+    queries: [],
+    keywords: [],
+    score: 0,
+    accepted: false,
+    note: REJECTED_NOTE,
+  };
+  return { ...plan, usage };
 }

@@ -11,6 +11,9 @@ env:
   AI_CHAT_PROVIDER: fake
   AI_EMBED_PROVIDER: fake
   YOUTUBE_METADATA_PROVIDER: fake
+  # Dummy shared secret for the web usage endpoints (session 13). Not a real value;
+  # tests set their own. Real deployments set INTERNAL_USAGE_TOKEN on the API and web.
+  INTERNAL_USAGE_TOKEN: ci-dummy-internal-usage-token
 
 jobs:
   quality:
@@ -129,6 +132,7 @@ jobs:
             tests/signed-out.test.ts \
             tests/learner-controls-proxy.test.ts \
             tests/gemini-route-auth.test.ts \
+            tests/web-usage-metering.test.ts \
             tests/lesson-controls.test.tsx \
             tests/video-detail-gemini.test.tsx
 

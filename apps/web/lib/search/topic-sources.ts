@@ -1,3 +1,5 @@
+import { safeRequestId, thrownStatus, usageEvent, type UsageMeter, type UsageStatus } from "@/lib/server/usage";
+
 export type TopicSource = {
   title: string;
   url: string;
@@ -100,7 +102,17 @@ async function openAlex(query: string): Promise<TopicSource[]> {
   })).filter((work) => work.url);
 }
 
+/** Tavily's per-request price entry in the API's price file. */
+const TAVILY_SEARCH_MODEL = "search_basic";
+
 async function tavily(query: string, apiKey: string): Promise<TopicSource[]> {
+  return (await tavilyCall(query, apiKey)).sources;
+}
+
+async function tavilyCall(
+  query: string,
+  apiKey: string,
+): Promise<{ sources: TopicSource[]; requestId?: string }> {
   const res = await fetch("https://api.tavily.com/search", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -113,23 +125,79 @@ async function tavily(query: string, apiKey: string): Promise<TopicSource[]> {
     }),
     signal: AbortSignal.timeout(12_000),
   });
-  if (!res.ok) return [];
+  if (!res.ok) throw new TavilyStatusError(res.status);
   const body = (await res.json().catch(() => null)) as {
     results?: { title?: string; url?: string; content?: string }[];
+    request_id?: string;
   } | null;
-  return (body?.results ?? []).map((result) => ({
+  const sources = (body?.results ?? []).map((result) => ({
     title: result.title || result.url || "Source",
     url: result.url || "",
     snippet: (result.content || "").slice(0, SNIPPET_CHARS),
     kind: sourceKind(result.url || ""),
     provider: "tavily" as const,
   })).filter((result) => result.url);
+  return { sources, requestId: safeRequestId(body?.request_id) };
 }
 
-export async function searchTopicSources(query: string): Promise<TopicSource[]> {
+class TavilyStatusError extends Error {
+  constructor(readonly status: number) {
+    super(`Tavily request failed (${status})`);
+    this.name = "TavilyStatusError";
+  }
+}
+
+/**
+ * One Tavily search, reserved before and settled after with `unit_count: 1`. A refused
+ * reservation skips Tavily: the free sources still run, and the route sees the refusal.
+ */
+async function meteredTavily(query: string, apiKey: string, meter: UsageMeter): Promise<TopicSource[]> {
+  const reservationId = await meter.reserve({
+    operation: "web.search_tavily",
+    provider: "tavily",
+    model: TAVILY_SEARCH_MODEL,
+    unit_count: 1,
+  });
+  if (!reservationId) return [];
+  const started = Date.now();
+  let status: UsageStatus = "succeeded";
+  let requestId: string | undefined;
+  try {
+    const result = await tavilyCall(query, apiKey);
+    requestId = result.requestId;
+    return result.sources;
+  } catch (error) {
+    status = error instanceof TavilyStatusError ? "failed" : thrownStatus(error);
+    return [];
+  } finally {
+    await meter.settle(reservationId, [
+      usageEvent({
+        provider: "tavily",
+        model: TAVILY_SEARCH_MODEL,
+        operation: "web.search_tavily",
+        attempt: 1,
+        status,
+        latencyMs: Date.now() - started,
+        unitCount: 1,
+        requestId,
+      }),
+    ]);
+  }
+}
+
+/**
+ * Papers and official docs for a query. Semantic Scholar and OpenAlex are free and not metered.
+ * Tavily is paid: with a `meter` (every route passes one) it is reserved and settled.
+ */
+export async function searchTopicSources(
+  query: string,
+  options: { meter?: UsageMeter } = {},
+): Promise<TopicSource[]> {
   const tavilyKey = runtimeEnv("TAVILY_API_KEY");
   const tasks = [semanticScholar(query), openAlex(query)];
-  if (tavilyKey) tasks.unshift(tavily(query, tavilyKey));
+  if (tavilyKey) {
+    tasks.unshift(options.meter ? meteredTavily(query, tavilyKey, options.meter) : tavily(query, tavilyKey));
+  }
   const batches = await Promise.all(tasks.map((task) => task.catch(() => [] as TopicSource[])));
   return rankTopicSources(batches.flat());
 }
