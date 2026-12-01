@@ -95,6 +95,9 @@ function signedInApi(access = "a"): Handler {
         ? Response.json({ id: "u1", email: "learner@example.com" })
         : Response.json({ error: { code: "UNAUTHENTICATED" } }, { status: 401 });
     }
+    // Metering (session 13): this learner's workspace has budget left.
+    if (path === "/api/v1/usage/reserve") return Response.json({ reservation_id: "res-1" });
+    if (path === "/api/v1/usage/settle") return Response.json({ reservation_id: "res-1", recorded: 1 });
     if (path.endsWith("/prepare")) return Response.json({ packed_history: "" });
     if (path.endsWith("/retrieve")) {
       return Response.json({
@@ -168,6 +171,7 @@ beforeEach(() => {
   vi.stubEnv("GEMINI_API_KEY", "test-gemini-key");
   vi.stubEnv("TAVILY_API_KEY", "test-tavily-key");
   vi.stubEnv("AI_CHAT_MODEL", "gemini-3.5-flash-lite");
+  vi.stubEnv("INTERNAL_USAGE_TOKEN", "test-internal-token");
   vi.spyOn(console, "info").mockImplementation(() => {});
 });
 

@@ -16,6 +16,12 @@ vi.mock("@/lib/server/learning-api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/server/learning-api")>()),
   requireLearningSession: async () => ({ ok: true, jar: new Map(), setCookies: [] }),
 }));
+// Metering is covered in web-usage-metering.test.ts. Here the workspace always has budget.
+vi.mock("@/lib/server/usage", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/server/usage")>()),
+  reserveUsage: async () => ({ ok: true, reservationId: "test-reservation" }),
+  settleUsage: async () => true,
+}));
 
 const LISTED = [
   "gemini-2.5-flash",

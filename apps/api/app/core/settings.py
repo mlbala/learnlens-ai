@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.paths import api_package_root, repo_root
@@ -121,6 +121,9 @@ class Settings(BaseSettings):
     usage_workspace_spend_cap_usd: float = Field(
         default=25.0, alias="USAGE_WORKSPACE_SPEND_CAP_USD"
     )
+    # Shared secret the Next.js server sends to /api/v1/usage/{reserve,settle}.
+    # No default: unset means those endpoints refuse with 503. Never sent to browsers.
+    internal_usage_token: SecretStr = Field(default=SecretStr(""), alias="INTERNAL_USAGE_TOKEN")
     # Structured JSON logs (phase 15). Set false for human-readable local dumps.
     log_json: bool = Field(default=True, alias="LOG_JSON")
     # Provider circuit breaker.

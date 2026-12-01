@@ -17,6 +17,12 @@ that could pass a cap is refused before any network request. `settle` swaps the
 reservation for the real usage in one statement and is idempotent. A reservation
 orphaned by a crash stops counting after `RESERVATION_TTL` and is cleared by
 `sweep_stale`.
+
+Web calls (session 13): the Next.js server reserves through `POST /api/v1/usage/reserve`
+and settles through `POST /api/v1/usage/settle` with one event per provider attempt.
+`find_reservation` scopes a reservation id to its workspace, and `settle_events` releases
+the hold once and writes one `source="web"` row per attempt, each keyed by the web's
+per-attempt idempotency key so a replay adds nothing.
 """
 
 from __future__ import annotations
@@ -27,6 +33,7 @@ import math
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -317,13 +324,15 @@ class UsageLedger:
         model: str,
         token_in: int,
         token_out: int = 0,
+        unit_count: int | None = None,
         period: str | None = None,
     ) -> Reservation:
         """Hold the call's worst case, or raise `WorkspaceQuotaExceeded` before it runs.
 
         The hold is added only if `used + reserved + this <= cap` for tokens and,
         for a priced model, spend, counting only reservations younger than
-        `RESERVATION_TTL`. An `unpriced` model reserves tokens only.
+        `RESERVATION_TTL`. An `unpriced` model reserves tokens only. A per-request
+        priced call (a Tavily search) passes `unit_count` and its operation as `model`.
         """
         period_key = period or current_period()
         await self._maybe_sweep()
@@ -332,6 +341,7 @@ class UsageLedger:
             model=model,
             token_in=token_in,
             token_out=token_out,
+            unit_count=unit_count,
             warn_unpriced=False,
         )
         check_spend = estimate.price_status != "unpriced"
@@ -394,6 +404,93 @@ class UsageLedger:
             )
         )
         return reservation
+
+    async def find_reservation(
+        self, workspace_id: uuid.UUID, reservation_id: uuid.UUID
+    ) -> Reservation | None:
+        """This workspace's reservation with this id; None when missing or another workspace's."""
+        row = (
+            await self._session.execute(
+                select(
+                    UsageReservation.id,
+                    UsageReservation.period,
+                    UsageReservation.tokens,
+                    UsageReservation.spend_usd,
+                ).where(
+                    UsageReservation.id == reservation_id,
+                    UsageReservation.workspace_id == workspace_id,
+                )
+            )
+        ).first()
+        if row is None:
+            return None
+        found_id, period, tokens, spend = row
+        return Reservation(
+            id=found_id,
+            workspace_id=workspace_id,
+            period=period,
+            tokens=int(tokens or 0),
+            spend_usd=Decimal(str(spend or 0)),
+            price_status="",
+        )
+
+    async def release(self, reservation: Reservation) -> bool:
+        """Drop a reservation's hold from the totals once; False when already settled or swept."""
+        if not await self._claim(reservation.id):
+            return False
+        await self._session.execute(
+            update(UsageLimit)
+            .where(
+                UsageLimit.workspace_id == reservation.workspace_id,
+                UsageLimit.period == reservation.period,
+            )
+            .values(
+                tokens_reserved=UsageLimit.tokens_reserved - reservation.tokens,
+                spend_reserved_usd=UsageLimit.spend_reserved_usd - reservation.spend_usd,
+                reservations_open=UsageLimit.reservations_open - 1,
+                updated_at=utcnow(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return True
+
+    async def settle_events(
+        self,
+        reservation: Reservation,
+        *,
+        user_id: uuid.UUID | None,
+        events: Sequence[Mapping[str, Any]],
+        source: LedgerSource = "web",
+    ) -> int:
+        """Release `reservation` and write one ledger row per attempt; returns rows written.
+
+        Each event carries its own `idempotency_key` (scoped to the workspace by the
+        caller), so a replay of the same events adds nothing. The calls already ran
+        and were billed: an event that takes a total over its cap is still recorded
+        (flagged `over_cap`) and the remaining events are recorded too.
+        """
+        await self.release(reservation)
+        written = 0
+        for event in events:
+            fields = dict(event)
+            key = fields.get("idempotency_key")
+            if key and await self._find_by_key(str(key)) is not None:
+                continue
+            try:
+                await self.record(
+                    workspace_id=reservation.workspace_id,
+                    user_id=user_id,
+                    period=reservation.period,
+                    source=source,
+                    **fields,
+                )
+            except WorkspaceQuotaExceeded as over:
+                logger.info(
+                    "usage_settle_over_cap",
+                    extra={"operation": fields.get("operation"), "code": over.code},
+                )
+            written += 1
+        return written
 
     async def record_refusal(
         self,

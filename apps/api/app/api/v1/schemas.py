@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, model_validator
 
 
 class RegisterRequest(BaseModel):
@@ -861,3 +861,90 @@ class PostLessonChatResponse(BaseModel):
 
 class LessonChatMessageListResponse(BaseModel):
     items: list[LessonChatMessageOut]
+
+
+# --- Web usage metering (session 13) -------------------------------------------------
+# The Next.js server reports counts only. It never sends a cost, and no prompt, lesson,
+# transcript, question, or search-result text: unknown fields are rejected.
+
+WebUsageProvider = Literal["gemini", "tavily"]
+WebUsageOperation = Literal[
+    "web.lesson_build", "web.lesson_ask", "web.search_plan", "web.search_tavily"
+]
+WebUsageStatus = Literal["succeeded", "failed", "timeout"]
+
+WEB_USAGE_MAX_EVENTS = 20
+_WEB_PROVIDER_FOR_OPERATION: dict[str, str] = {
+    "web.lesson_build": "gemini",
+    "web.lesson_ask": "gemini",
+    "web.search_plan": "gemini",
+    "web.search_tavily": "tavily",
+}
+_MODEL_ID = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
+_TOKEN_MAX = 10_000_000
+
+
+def _check_operation_provider(operation: str, provider: str) -> None:
+    if _WEB_PROVIDER_FOR_OPERATION[operation] != provider:
+        msg = f"{operation} is not a {provider} operation"
+        raise ValueError(msg)
+
+
+class WebUsageReserveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation: WebUsageOperation
+    provider: WebUsageProvider
+    model: str = Field(pattern=_MODEL_ID)
+    est_input_tokens: int = Field(default=0, ge=0, le=_TOKEN_MAX)
+    max_output_tokens: int | None = Field(default=None, ge=0, le=_TOKEN_MAX)
+    unit_count: int | None = Field(default=None, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def _one_bound(self) -> WebUsageReserveRequest:
+        _check_operation_provider(self.operation, self.provider)
+        if self.provider == "tavily":
+            if self.unit_count is None or self.max_output_tokens is not None:
+                raise ValueError("a tavily reservation takes unit_count only")
+        elif self.max_output_tokens is None or self.unit_count is not None:
+            raise ValueError("a gemini reservation takes max_output_tokens")
+        return self
+
+
+class WebUsageReserveResponse(BaseModel):
+    reservation_id: uuid.UUID
+
+
+class WebUsageEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: uuid.UUID
+    provider: WebUsageProvider
+    model: str = Field(pattern=_MODEL_ID)
+    operation: WebUsageOperation
+    attempt: int = Field(default=1, ge=1, le=WEB_USAGE_MAX_EVENTS)
+    status: WebUsageStatus
+    input_tokens: int | None = Field(default=None, ge=0, le=_TOKEN_MAX)
+    output_tokens: int | None = Field(default=None, ge=0, le=_TOKEN_MAX)
+    cached_tokens: int | None = Field(default=None, ge=0, le=_TOKEN_MAX)
+    thinking_tokens: int | None = Field(default=None, ge=0, le=_TOKEN_MAX)
+    unit_count: int | None = Field(default=None, ge=0, le=100)
+    latency_ms: int = Field(default=0, ge=0, le=3_600_000)
+    request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._:-]{1,64}$")
+
+    @model_validator(mode="after")
+    def _matches_operation(self) -> WebUsageEvent:
+        _check_operation_provider(self.operation, self.provider)
+        return self
+
+
+class WebUsageSettleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reservation_id: uuid.UUID
+    events: list[WebUsageEvent] = Field(default_factory=list, max_length=WEB_USAGE_MAX_EVENTS)
+
+
+class WebUsageSettleResponse(BaseModel):
+    reservation_id: uuid.UUID
+    recorded: int
