@@ -9,16 +9,26 @@ request cannot erase a billed call. Rows hold counts, ids, and status only.
 A real provider with no context fails closed with `UNMETERED_LLM_CALL` before any
 network request. The fake provider with no context (offline unit tests, or inside
 `metering_disabled`) runs unmetered.
+
+Before the adapter runs, the call reserves its worst case on the same short-session
+pattern (session 12): input tokens are `ceil(chars / 4)` over the instructions, user
+input, and evidence (or the texts to embed), output tokens are `max_output_tokens`.
+A call that could pass a workspace cap writes a `refused_budget` row and raises
+`WorkspaceQuotaExceeded` without calling the adapter. However the call ends, its
+ledger row settles the reservation.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import logging
 import time
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import anyio
 
 from app.ai.contracts import (
     EmbeddingModel,
@@ -35,6 +45,9 @@ from app.core.observability.llm_context import (
     metering_disabled_reason,
 )
 from app.core.settings import Settings
+
+if TYPE_CHECKING:
+    from app.services.usage_ledger import Reservation
 
 logger = logging.getLogger(__name__)
 
@@ -104,14 +117,19 @@ async def _write_row(
     status: str,
     attempt: int,
     metadata: dict[str, Any],
+    reservation: Reservation | None = None,
 ) -> uuid.UUID:
-    """Insert and commit one row on a fresh session. Quota errors propagate."""
+    """Insert and commit one row on a fresh session, settling `reservation`.
+
+    Quota errors propagate.
+    """
     # Lazy import: services import the ai package, so a top-level import would cycle.
     from app.services.usage_ledger import UsageLedger
 
     async with ctx.session_factory() as session:
         try:
             run = await UsageLedger(session, settings).record(
+                reservation=reservation,
                 workspace_id=ctx.workspace_id,
                 user_id=ctx.user_id,
                 provider=provider,
@@ -137,6 +155,98 @@ async def _write_row(
             await session.rollback()
             raise
         return run.id
+
+
+def text_input_chars(request: ModelRequest) -> int:
+    """Characters the provider is sent: instructions, user input, and evidence."""
+    evidence = (
+        json.dumps(request.evidence, ensure_ascii=False, default=str) if request.evidence else ""
+    )
+    return len(request.instructions) + len(request.user_input) + len(evidence)
+
+
+async def _reserve(
+    ctx: LlmCallContext,
+    settings: Settings,
+    *,
+    provider: str,
+    model: str,
+    input_chars: int,
+    max_output_tokens: int,
+    operation: str,
+    request_hash: str,
+    prompt_version: str,
+    metadata: dict[str, Any],
+) -> Reservation:
+    """Hold the call's worst case, or write a `refused_budget` row and raise."""
+    from app.services.usage import WorkspaceQuotaExceeded
+    from app.services.usage_ledger import UsageLedger, estimate_tokens
+
+    async with ctx.session_factory() as session:
+        try:
+            reservation = await UsageLedger(session, settings).reserve(
+                workspace_id=ctx.workspace_id,
+                provider=provider,
+                model=model,
+                token_in=estimate_tokens(input_chars),
+                token_out=max(0, int(max_output_tokens)),
+            )
+            await session.commit()
+            return reservation
+        except WorkspaceQuotaExceeded as refused:
+            await session.rollback()
+            error = refused
+        except BaseException:
+            await session.rollback()
+            raise
+
+    async with ctx.session_factory() as session:
+        try:
+            await UsageLedger(session, settings).record_refusal(
+                workspace_id=ctx.workspace_id,
+                user_id=ctx.user_id,
+                provider=provider,
+                model=model,
+                operation=operation,
+                request_hash=request_hash,
+                prompt_version=prompt_version,
+                refusal_code=error.code,
+                request_id=ctx.request_id,
+                trace_id=ctx.trace_id,
+                metadata_json=metadata,
+            )
+            await session.commit()
+        except Exception:  # noqa: BLE001 — the refusal itself must still reach the caller
+            await session.rollback()
+            logger.exception("llm_ledger_refusal_row_not_written")
+    logger.info(
+        "llm_call_refused_budget",
+        extra={"provider": provider, "model": model, "operation": operation, "code": error.code},
+    )
+    raise error
+
+
+async def _settle_interrupted(
+    ctx: LlmCallContext, settings: Settings, reservation: Reservation, **fields: Any
+) -> None:
+    """Settle a call that ended without a result or an error (cancellation)."""
+    try:
+        with anyio.CancelScope(shield=True):
+            await _write_row(
+                ctx,
+                settings,
+                token_in=None,
+                token_out=None,
+                token_cached=None,
+                token_thinking=None,
+                tokens_estimated=False,
+                status="failed",
+                attempt=1,
+                reservation=reservation,
+                **fields,
+            )
+    except Exception:  # noqa: BLE001 — the sweep releases the reservation later
+        logger.exception("llm_ledger_reservation_not_settled")
 
 
 async def _write_failed_row(
@@ -205,48 +315,80 @@ class MeteredTextModel:
             request.user_input,
         )
         metadata: dict[str, Any] = {**ctx.metadata, "purpose": request.purpose}
-        started = time.perf_counter()
-        try:
-            result = await self._inner.generate_structured(request)
-        except Exception as exc:
-            metadata["error_code"] = _error_code(exc)
-            failed_id = await _write_failed_row(
-                ctx,
-                self._settings,
-                exc,
-                provider=self.provider,
-                model=self.model,
-                operation=operation,
-                request_hash=request_hash,
-                prompt_version=request.prompt_version,
-                latency_ms=_elapsed_ms(started),
-                metadata=metadata,
-            )
-            _attach_ledger_id(exc, failed_id)
-            raise
-
-        usage = result.usage
-        ledger_id = await _write_row(
+        reservation = await _reserve(
             ctx,
             self._settings,
-            provider=usage.provider or self.provider,
-            model=usage.model or self.model,
+            provider=self.provider,
+            model=self.model,
+            input_chars=text_input_chars(request),
+            max_output_tokens=request.max_output_tokens,
             operation=operation,
             request_hash=request_hash,
             prompt_version=request.prompt_version,
-            token_in=usage.input_tokens,
-            token_out=usage.output_tokens,
-            token_cached=usage.cached_tokens,
-            token_thinking=usage.thinking_tokens,
-            tokens_estimated=usage.tokens_estimated,
-            latency_ms=_elapsed_ms(started),
-            status="succeeded",
-            attempt=usage.attempts,
             metadata=metadata,
         )
-        return dataclasses.replace(
-            result, usage=dataclasses.replace(usage, ledger_id=ledger_id)
-        )
+        started = time.perf_counter()
+        settled = False
+        try:
+            try:
+                result = await self._inner.generate_structured(request)
+            except Exception as exc:
+                settled = True
+                metadata["error_code"] = _error_code(exc)
+                failed_id = await _write_failed_row(
+                    ctx,
+                    self._settings,
+                    exc,
+                    provider=self.provider,
+                    model=self.model,
+                    operation=operation,
+                    request_hash=request_hash,
+                    prompt_version=request.prompt_version,
+                    latency_ms=_elapsed_ms(started),
+                    metadata=metadata,
+                    reservation=reservation,
+                )
+                _attach_ledger_id(exc, failed_id)
+                raise
+
+            settled = True
+            usage = result.usage
+            ledger_id = await _write_row(
+                ctx,
+                self._settings,
+                provider=usage.provider or self.provider,
+                model=usage.model or self.model,
+                operation=operation,
+                request_hash=request_hash,
+                prompt_version=request.prompt_version,
+                token_in=usage.input_tokens,
+                token_out=usage.output_tokens,
+                token_cached=usage.cached_tokens,
+                token_thinking=usage.thinking_tokens,
+                tokens_estimated=usage.tokens_estimated,
+                latency_ms=_elapsed_ms(started),
+                status="succeeded",
+                attempt=usage.attempts,
+                metadata=metadata,
+                reservation=reservation,
+            )
+            return dataclasses.replace(
+                result, usage=dataclasses.replace(usage, ledger_id=ledger_id)
+            )
+        finally:
+            if not settled:
+                await _settle_interrupted(
+                    ctx,
+                    self._settings,
+                    reservation,
+                    provider=self.provider,
+                    model=self.model,
+                    operation=operation,
+                    request_hash=request_hash,
+                    prompt_version=request.prompt_version,
+                    latency_ms=_elapsed_ms(started),
+                    metadata={**metadata, "error_code": "cancelled"},
+                )
 
     async def health(self) -> dict[str, str]:
         return await self._inner.health()
@@ -300,46 +442,78 @@ class MeteredEmbeddingModel:
             "embed_kind": fallback_operation,
             "input_count": len(texts),
         }
-        started = time.perf_counter()
-        try:
-            result = await self._inner.embed_documents_with_usage(texts)
-        except Exception as exc:
-            metadata["error_code"] = _error_code(exc)
-            failed_id = await _write_failed_row(
-                ctx,
-                self._settings,
-                exc,
-                provider=self.provider,
-                model=self.model,
-                operation=operation,
-                request_hash=request_hash,
-                prompt_version="",
-                latency_ms=_elapsed_ms(started),
-                metadata=metadata,
-            )
-            _attach_ledger_id(exc, failed_id)
-            raise
-
-        usage = result.usage
-        await _write_row(
+        reservation = await _reserve(
             ctx,
             self._settings,
-            provider=usage.provider or self.provider,
-            model=usage.model or self.model,
+            provider=self.provider,
+            model=self.model,
+            input_chars=sum(len(text) for text in texts),
+            max_output_tokens=0,
             operation=operation,
             request_hash=request_hash,
             prompt_version="",
-            token_in=usage.input_tokens,
-            token_out=None,
-            token_cached=None,
-            token_thinking=None,
-            tokens_estimated=usage.tokens_estimated,
-            latency_ms=_elapsed_ms(started),
-            status="succeeded",
-            attempt=usage.attempts,
             metadata=metadata,
         )
-        return result
+        started = time.perf_counter()
+        settled = False
+        try:
+            try:
+                result = await self._inner.embed_documents_with_usage(texts)
+            except Exception as exc:
+                settled = True
+                metadata["error_code"] = _error_code(exc)
+                failed_id = await _write_failed_row(
+                    ctx,
+                    self._settings,
+                    exc,
+                    provider=self.provider,
+                    model=self.model,
+                    operation=operation,
+                    request_hash=request_hash,
+                    prompt_version="",
+                    latency_ms=_elapsed_ms(started),
+                    metadata=metadata,
+                    reservation=reservation,
+                )
+                _attach_ledger_id(exc, failed_id)
+                raise
+
+            settled = True
+            usage = result.usage
+            await _write_row(
+                ctx,
+                self._settings,
+                provider=usage.provider or self.provider,
+                model=usage.model or self.model,
+                operation=operation,
+                request_hash=request_hash,
+                prompt_version="",
+                token_in=usage.input_tokens,
+                token_out=None,
+                token_cached=None,
+                token_thinking=None,
+                tokens_estimated=usage.tokens_estimated,
+                latency_ms=_elapsed_ms(started),
+                status="succeeded",
+                attempt=usage.attempts,
+                metadata=metadata,
+                reservation=reservation,
+            )
+            return result
+        finally:
+            if not settled:
+                await _settle_interrupted(
+                    ctx,
+                    self._settings,
+                    reservation,
+                    provider=self.provider,
+                    model=self.model,
+                    operation=operation,
+                    request_hash=request_hash,
+                    prompt_version="",
+                    latency_ms=_elapsed_ms(started),
+                    metadata={**metadata, "error_code": "cancelled"},
+                )
 
     async def health(self) -> dict[str, str]:
         return await self._inner.health()

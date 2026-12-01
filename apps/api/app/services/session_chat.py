@@ -331,7 +331,7 @@ class SessionChatService:
             )
         except WorkspaceQuotaExceeded as exc:
             # A metered call took the workspace over its cap; the row is recorded.
-            raise SessionChatError(429, exc.code, exc.message) from exc
+            raise SessionChatError(exc.status_code, exc.code, exc.message) from exc
 
     async def _post_message(
         self,
@@ -541,7 +541,7 @@ class SessionChatService:
                 sources=sources,
             )
         except WorkspaceQuotaExceeded as exc:
-            raise SessionChatError(429, exc.code, exc.message) from exc
+            raise SessionChatError(exc.status_code, exc.code, exc.message) from exc
 
     async def _retrieve(
         self,

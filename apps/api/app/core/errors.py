@@ -8,6 +8,7 @@ from fastapi import HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from app.core.policies.privacy_policy import PrivacyPolicy
+from app.services.usage import WorkspaceQuotaExceeded
 
 
 def error_body(
@@ -55,6 +56,19 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
             request_id=request_id,
         )
     return JSONResponse(status_code=exc.status_code, content=body)
+
+
+async def quota_exceeded_handler(request: Request, exc: Exception) -> JSONResponse:
+    """A budget refusal no route mapped: 402 for the spend cap, 429 for the others."""
+    assert isinstance(exc, WorkspaceQuotaExceeded)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=error_body(
+            code=exc.code,
+            message=exc.message,
+            request_id=getattr(request.state, "request_id", None),
+        ),
+    )
 
 
 def unauthorized(request_id: str | None = None) -> NoReturn:

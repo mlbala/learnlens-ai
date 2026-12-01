@@ -625,3 +625,84 @@ def test_no_service_constructs_an_adapter_directly() -> None:
                 if node.func.id in adapters:
                     offenders.append(f"app/{rel}:{node.lineno}")
     assert not offenders, f"Adapters built outside the factory (unmetered): {offenders}"
+
+
+# --- session 12: budget reservations ---------------------------------------------
+
+
+async def _open_reservations(db: Ledger) -> tuple[int, int, int]:
+    async with db.factory() as session:
+        limits = await session.scalar(
+            select(UsageLimit).where(UsageLimit.workspace_id == db.workspace_id)
+        )
+        assert limits is not None
+        return limits.tokens_reserved, limits.reservations_open, limits.requests_used
+
+
+async def test_every_metered_call_reserves_then_settles(
+    ledger_db: Ledger, settings: Settings
+) -> None:
+    from app.db.models.usage import UsageReservation
+
+    text = MeteredTextModel(FakeTextAdapter(), settings=settings)
+    embed = MeteredEmbeddingModel(FakeEmbeddingAdapter(), settings=settings)
+    async with _billed(ledger_db, "lesson_chat"):
+        await text.generate_structured(sample_request())
+        await embed.embed_documents(["alpha beta", "gamma"])
+    rows = await _rows(ledger_db)
+    async with ledger_db.factory() as session:
+        reservations = list((await session.execute(select(UsageReservation))).scalars())
+    assert len(rows) == len(reservations) == 2
+    assert all(r.released_at is not None for r in reservations)
+    assert {r.idempotency_key for r in rows} == {
+        f"reservation:{r.id}" for r in reservations
+    }
+    assert await _open_reservations(ledger_db) == (0, 0, 2)
+
+
+async def test_refused_text_call_never_reaches_the_adapter(
+    ledger_db: Ledger, settings: Settings
+) -> None:
+    from app.services.usage import BUDGET_MESSAGE, WorkspaceQuotaExceeded, current_period
+
+    inner = FakeTextAdapter()
+    inner.generate_structured = AsyncMock(side_effect=AssertionError("adapter called"))  # type: ignore[method-assign]
+    model = GuardedTextModel(
+        MeteredTextModel(inner, settings=settings),
+        max_input_characters=50_000,
+        max_regen_loops=1,
+    )
+    async with ledger_db.factory() as session:
+        await UsageLedger(session, settings)._ensure_period_row(
+            ledger_db.workspace_id, current_period()
+        )
+        limits = await session.scalar(
+            select(UsageLimit).where(UsageLimit.workspace_id == ledger_db.workspace_id)
+        )
+        assert limits is not None
+        limits.tokens_cap = 10  # far below max_output_tokens=400
+        await session.commit()
+    async with _billed(ledger_db, "grounded_qa"):
+        with pytest.raises(WorkspaceQuotaExceeded) as excinfo:
+            await model.generate_structured(sample_request())
+    assert excinfo.value.code == "WORKSPACE_TOKEN_QUOTA_EXCEEDED"
+    assert excinfo.value.message == BUDGET_MESSAGE
+    inner.generate_structured.assert_not_called()
+    rows = await _rows(ledger_db)
+    assert [(r.status, r.token_in, r.operation) for r in rows] == [
+        ("refused_budget", None, "grounded_qa")
+    ]
+    assert await _open_reservations(ledger_db) == (0, 0, 0)
+
+
+async def test_unmetered_fake_call_makes_no_reservation(
+    ledger_db: Ledger, settings: Settings
+) -> None:
+    from app.db.models.usage import UsageReservation
+
+    model = MeteredTextModel(FakeTextAdapter(), settings=settings)
+    with metering_disabled("offline_eval"):
+        await model.generate_structured(sample_request())
+    await model.generate_structured(sample_request())  # no context: fake runs unmetered
+    async with ledger_db.factory() as session:
+        assert (await session.execute(select(UsageReservation))).first() is None

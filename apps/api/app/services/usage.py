@@ -20,12 +20,22 @@ from app.db.models import IngestionJob, ProviderRun
 from app.db.models.usage import UsageLimit
 from app.db.repositories.usage import UsageLimitRepository
 
+# Shown when a metered call is refused because it could pass the month's budget.
+BUDGET_MESSAGE = "This workspace has used its AI budget for this month."
+SPEND_QUOTA_CODE = "WORKSPACE_SPEND_QUOTA_EXCEEDED"
+TOKEN_QUOTA_CODE = "WORKSPACE_TOKEN_QUOTA_EXCEEDED"
+
 
 class WorkspaceQuotaExceeded(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+
+    @property
+    def status_code(self) -> int:
+        """402 when the spend cap is the limit; 429 for token, request, and job caps."""
+        return 402 if self.code == SPEND_QUOTA_CODE else 429
 
 
 @dataclass(frozen=True, slots=True)

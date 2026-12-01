@@ -37,7 +37,7 @@ def test_alembic_offline_sql_generation() -> None:
     assert rev is not None
     assert "users" in (rev.doc or "users") or rev.revision == "20261118_0001"
     head = scripts.get_current_head()
-    assert head == "20261130_0014"
+    assert head == "20261201_0015"
     summaries_rev = scripts.get_revision("20261120_0003")
     assert summaries_rev is not None
     assert summaries_rev.down_revision == "20261119_0002"
@@ -74,6 +74,68 @@ def test_alembic_offline_sql_generation() -> None:
     ledger_rev = scripts.get_revision("20261130_0014")
     assert ledger_rev is not None
     assert ledger_rev.down_revision == "20261123_0013"
+    reservations_rev = scripts.get_revision("20261201_0015")
+    assert reservations_rev is not None
+    assert reservations_rev.down_revision == "20261130_0014"
+
+
+def test_usage_reservations_migration_adds_columns_and_table() -> None:
+    """Session 12: reserved totals on usage_limits plus a sweepable reservations table."""
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    path = API_ROOT / "alembic" / "versions" / "20261201_0015_usage_reservations.py"
+    spec = importlib.util.spec_from_file_location("alembic_0015", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert (module.revision, module.down_revision) == ("20261201_0015", "20261130_0014")
+
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE workspaces (id CHAR(32) PRIMARY KEY)"))
+        conn.execute(
+            sa.text(
+                "CREATE TABLE usage_limits (id CHAR(32) PRIMARY KEY, workspace_id CHAR(32), "
+                "period VARCHAR(16), tokens_used INTEGER NOT NULL DEFAULT 0)"
+            )
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO usage_limits (id, workspace_id, period) VALUES ('a', 'w', '2026-12')"
+            )
+        )
+        with Operations.context(MigrationContext.configure(conn)):
+            module.upgrade()
+            inspector = sa.inspect(conn)
+            limits = {c["name"]: c for c in inspector.get_columns("usage_limits")}
+            for name in ("tokens_reserved", "spend_reserved_usd", "reservations_open"):
+                assert name in limits
+                assert limits[name]["nullable"] is False
+            row = conn.execute(
+                sa.text(
+                    "SELECT tokens_reserved, spend_reserved_usd, reservations_open "
+                    "FROM usage_limits"
+                )
+            ).one()
+            assert [float(v) for v in row] == [0, 0, 0]
+            columns = {c["name"] for c in inspector.get_columns("usage_reservations")}
+            assert columns == {
+                "id",
+                "workspace_id",
+                "period",
+                "tokens",
+                "spend_usd",
+                "created_at",
+                "released_at",
+            }
+            module.downgrade()
+            inspector = sa.inspect(conn)
+            assert "usage_reservations" not in inspector.get_table_names()
+            assert "tokens_reserved" not in {
+                c["name"] for c in inspector.get_columns("usage_limits")
+            }
 
 
 @pytest.mark.integration

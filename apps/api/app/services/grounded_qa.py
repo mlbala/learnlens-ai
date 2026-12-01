@@ -238,13 +238,13 @@ class GroundedQaService:
             try:
                 usage.check_chat_allowed(str(actor_user_id))
             except UsageQuotaExceeded as exc:
-                raise GroundedQaError(429, exc.code, exc.message) from exc
+                raise GroundedQaError(exc.status_code, exc.code, exc.message) from exc
 
         workspace_usage = UsageService(self._session, self._settings)
         try:
             await workspace_usage.check_request_allowed(workspace_id)
         except WorkspaceQuotaExceeded as exc:
-            raise GroundedQaError(429, exc.code, exc.message) from exc
+            raise GroundedQaError(exc.status_code, exc.code, exc.message) from exc
 
         thread = await self.get_thread(thread_id=thread_id, workspace_id=workspace_id)
         if thread is None:
@@ -292,7 +292,7 @@ class GroundedQaService:
                 query_text=question_clean,
             )
         except WorkspaceQuotaExceeded as exc:
-            raise GroundedQaError(429, exc.code, exc.message) from exc
+            raise GroundedQaError(exc.status_code, exc.code, exc.message) from exc
         packet = await self._hydrate_evidence(
             workspace_id=workspace_id,
             scope_kind=authorized.scope_kind,
@@ -359,7 +359,7 @@ class GroundedQaService:
             raise GroundedQaError(status, exc.code, exc.message) from exc
         except WorkspaceQuotaExceeded as exc:
             # The metered model recorded the call; the result is not used.
-            raise GroundedQaError(429, exc.code, exc.message) from exc
+            raise GroundedQaError(exc.status_code, exc.code, exc.message) from exc
         # OutputPolicy: strip unsafe URLs / minimize PII before citation membership checks.
         sanitized_payload = OutputPolicy.sanitize_payload_strings(
             result.parsed if isinstance(result.parsed, dict) else {}

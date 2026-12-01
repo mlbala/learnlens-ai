@@ -403,7 +403,7 @@ class SummarizationService:
                 result = await model.generate_structured(request)
         except WorkspaceQuotaExceeded as exc:
             # The metered model recorded the call; the result is not used.
-            raise SummarizationError(429, exc.code, exc.message) from exc
+            raise SummarizationError(exc.status_code, exc.code, exc.message) from exc
         except Exception as exc:  # noqa: BLE001 — map to safe failure
             logger.warning(
                 "summary_provider_failed",

@@ -106,7 +106,7 @@ class TranscriptIngestService:
         try:
             await workspace_usage.check_job_allowed(workspace_id)
         except WorkspaceQuotaExceeded as exc:
-            raise TranscriptIngestError(429, exc.code, exc.message) from exc
+            raise TranscriptIngestError(exc.status_code, exc.code, exc.message) from exc
 
         video = await self._videos.get_in_workspace(
             video_id=video_id,
