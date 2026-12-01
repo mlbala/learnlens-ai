@@ -1,11 +1,16 @@
-"""Lightweight OpenTelemetry-compatible tracing (in-process; no paid exporters)."""
+"""Lightweight OpenTelemetry-compatible tracing (in-process; no paid exporters).
+
+Every finished span is written as a `span_finished` log line. When
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set, `app.core.observability.otlp` also installs an
+export hook here and finished spans are sent over OTLP HTTP. Off by default.
+"""
 
 from __future__ import annotations
 
 import logging
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -88,6 +93,20 @@ _current: ContextVar[SpanContext | None] = ContextVar("learnlens_span_ctx", defa
 _recent_spans: list[dict[str, Any]] = []
 _MAX_RECENT = 200
 
+SpanHook = Callable[["Span"], None]
+# Set only by the optional OTLP export (session 14); None keeps tracing log-only.
+_export_hook: SpanHook | None = None
+
+
+def set_span_export_hook(hook: SpanHook | None) -> None:
+    """Install (or clear, with None) the callable every finished span is handed to."""
+    global _export_hook
+    _export_hook = hook
+
+
+def span_export_hook() -> SpanHook | None:
+    return _export_hook
+
 
 def _new_trace_id() -> str:
     return uuid.uuid4().hex
@@ -151,12 +170,17 @@ def clear_context() -> None:
 
 
 @contextmanager
-def start_span(name: str, **attributes: Any) -> Iterator[Span]:
+def start_span(name: str, *, trace_id: str | None = None, **attributes: Any) -> Iterator[Span]:
+    """Open a child of the current span, or a root span when none is bound.
+
+    `trace_id` applies only to a root span: it lets a caller that already knows its
+    trace (an LLM call context) keep that id when no request span is bound.
+    """
     parent = _current.get()
     if parent is None:
         request_id = str(uuid.uuid4())
         ctx = SpanContext(
-            trace_id=_new_trace_id(),
+            trace_id=trace_id or _new_trace_id(),
             span_id=_new_span_id(),
             request_id=request_id,
         )
@@ -172,7 +196,10 @@ def start_span(name: str, **attributes: Any) -> Iterator[Span]:
     try:
         yield span
     except Exception as exc:
-        span.record_error(type(exc).__name__, message=str(exc)[:200])
+        # A code the caller already recorded (a provider error code) is kept, and the
+        # exception text is not added: it may echo request content.
+        if span.error_code is None:
+            span.record_error(type(exc).__name__, message=str(exc)[:200])
         raise
     finally:
         span.end()
@@ -180,6 +207,12 @@ def start_span(name: str, **attributes: Any) -> Iterator[Span]:
         if len(_recent_spans) > _MAX_RECENT:
             del _recent_spans[: len(_recent_spans) - _MAX_RECENT]
         _current.reset(token)
+        hook = _export_hook
+        if hook is not None:
+            try:
+                hook(span)
+            except Exception:  # noqa: BLE001 — export must never break the traced call
+                logger.debug("span_export_failed", exc_info=True)
 
 
 def recent_spans_for_tests() -> list[dict[str, Any]]:

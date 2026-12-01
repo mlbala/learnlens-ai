@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 from celery import Celery
+from celery.signals import worker_process_init
 
 from app.core.settings import get_settings
 
@@ -38,6 +39,19 @@ def _build_celery() -> Celery:
 
 
 celery_app = _build_celery()
+
+
+@worker_process_init.connect
+def _configure_worker_tracing(**_: object) -> None:
+    """Each worker process exports spans over OTLP only when the endpoint is set."""
+    from app.core.observability.otlp import configure_otlp_export
+
+    settings = get_settings()
+    configure_otlp_export(
+        settings.otel_exporter_otlp_endpoint,
+        headers=settings.otel_exporter_otlp_headers.get_secret_value(),
+        service_name=f"{settings.otel_service_name}-worker",
+    )
 
 
 def is_eager() -> bool:

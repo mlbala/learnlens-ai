@@ -126,6 +126,13 @@ class Settings(BaseSettings):
     internal_usage_token: SecretStr = Field(default=SecretStr(""), alias="INTERNAL_USAGE_TOKEN")
     # Structured JSON logs (phase 15). Set false for human-readable local dumps.
     log_json: bool = Field(default=True, alias="LOG_JSON")
+    # Optional OTLP HTTP span export (session 14). Empty = off: spans stay log lines and
+    # the OpenTelemetry exporter is never imported. Headers: `key=value,key2=value2`.
+    otel_exporter_otlp_endpoint: str = Field(default="", alias="OTEL_EXPORTER_OTLP_ENDPOINT")
+    otel_exporter_otlp_headers: SecretStr = Field(
+        default=SecretStr(""), alias="OTEL_EXPORTER_OTLP_HEADERS"
+    )
+    otel_service_name: str = Field(default="learnlens-api", alias="OTEL_SERVICE_NAME")
     # Provider circuit breaker.
     circuit_failure_threshold: int = Field(default=3, alias="CIRCUIT_FAILURE_THRESHOLD")
     circuit_recovery_timeout_seconds: float = Field(

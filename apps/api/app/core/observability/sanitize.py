@@ -22,6 +22,10 @@ _FORBIDDEN_KEY_FRAGMENTS = (
     "message_content",
 )
 
+# GenAI semantic-convention counts. Their names contain "token" (blocked above for
+# secrets), so they pass only by exact name and only as integers, never as text.
+_COUNT_KEYS = frozenset({"gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"})
+
 _UUID = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -53,6 +57,10 @@ def sanitize_span_attributes(attrs: dict[str, Any] | None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in attrs.items():
         key_l = str(key).lower()
+        if key_l in _COUNT_KEYS:
+            if isinstance(value, int) and not isinstance(value, bool):
+                out[key] = value
+            continue
         if any(frag in key_l for frag in _FORBIDDEN_KEY_FRAGMENTS):
             continue
         if isinstance(value, str):

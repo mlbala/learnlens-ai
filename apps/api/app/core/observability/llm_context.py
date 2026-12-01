@@ -39,6 +39,9 @@ class LlmCallContext:
     metadata: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     # Where ledger rows are written: an async_sessionmaker, opened per row.
     session_factory: Any = None
+    # The outermost operation (`lesson_chat` while `lesson_chat.judge` runs). Nested
+    # contexts keep it, so the usage page can name the request each call belonged to.
+    root_operation: str = ""
 
 
 _current: ContextVar[LlmCallContext | None] = ContextVar("learnlens_llm_ctx", default=None)
@@ -99,6 +102,7 @@ async def llm_call_context(
             trace_id=_clip(trace_id or get_trace_id()),
             metadata=MappingProxyType(_id_metadata(metadata)),
             session_factory=session_factory,
+            root_operation=operation[:_OPERATION_MAX],
         )
     token = _current.set(ctx)
     try:

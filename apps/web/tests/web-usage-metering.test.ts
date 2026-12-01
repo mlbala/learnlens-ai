@@ -9,7 +9,7 @@ import { POST as geminiLesson } from "@/app/api/gemini-lesson/route";
 import { POST as lessonChat } from "@/app/api/lesson-chat/route";
 import { resetGeminiModelCache } from "@/lib/lesson/gemini-models";
 import { LESSON_PROMPT } from "@/lib/lesson/lesson-reply";
-import { estimateTokens, readGeminiUsage } from "@/lib/server/usage";
+import { estimateTokens, newTraceparent, readGeminiUsage } from "@/lib/server/usage";
 
 const API = "http://api.test";
 const TOKEN = "test-internal-usage-token";
@@ -532,6 +532,56 @@ describe("Gemini keys stay out of URLs", () => {
       return source.includes(GEMINI) && /[?&]key=/.test(source);
     });
     expect(offenders).toEqual([]);
+  });
+});
+
+describe("one trace per web request (session 14)", () => {
+  const TRACEPARENT_RE = /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/;
+  const traceparentOf = (call: Call) =>
+    (call.init.headers as Record<string, string> | undefined)?.traceparent;
+
+  it("lesson-chat sends one traceparent on reserve, settle, and its other API calls", async () => {
+    const net = network();
+    const response = await lessonChat(chatRequest());
+    expect(response.status).toBe(200);
+    const apiCalls = net.calls.filter(
+      (call) => call.url.startsWith(API) && !call.url.endsWith("/api/v1/me"),
+    );
+    const usageCalls = apiCalls.filter((call) => call.url.includes("/api/v1/usage/"));
+    expect(usageCalls.length).toBeGreaterThanOrEqual(6);
+    const sent = new Set(apiCalls.map(traceparentOf));
+    expect(sent.size).toBe(1);
+    const [traceparent] = [...sent];
+    expect(traceparent).toMatch(TRACEPARENT_RE);
+    expect(apiCalls.map((call) => call.url.slice(API.length))).toEqual(
+      expect.arrayContaining([
+        `/api/v1/lesson-chat/videos/${LESSON_VIDEO}/prepare`,
+        `/api/v1/lesson-chat/videos/${LESSON_VIDEO}/retrieve`,
+        `/api/v1/lesson-chat/videos/${LESSON_VIDEO}/messages`,
+      ]),
+    );
+    // Never sent to Gemini or Tavily.
+    expect(net.paid().every((call) => traceparentOf(call) === undefined)).toBe(true);
+  });
+
+  it("gemini-lesson's reserve and settle share a trace, and requests get new ones", async () => {
+    const first = network();
+    await geminiLesson(lessonRequest());
+    const second = network();
+    await geminiLesson(lessonRequest());
+    const traceOf = (net: ReturnType<typeof network>) =>
+      new Set(net.calls.filter((call) => call.url.includes("/api/v1/usage/")).map(traceparentOf));
+    const [a, b] = [traceOf(first), traceOf(second)];
+    expect(a.size).toBe(1);
+    expect(b.size).toBe(1);
+    expect([...a][0]).toMatch(TRACEPARENT_RE);
+    expect([...a][0]).not.toBe([...b][0]);
+  });
+
+  it("builds valid, random traceparents", () => {
+    const ids = new Set(Array.from({ length: 50 }, () => newTraceparent()));
+    expect(ids.size).toBe(50);
+    for (const id of ids) expect(id).toMatch(TRACEPARENT_RE);
   });
 });
 
