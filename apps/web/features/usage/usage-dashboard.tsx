@@ -1,6 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { useContext, useEffect, useMemo, useState } from "react";
+
+import {
+  UsageDetails,
+  emptyBreakdown,
+  type RecentRequest,
+  type UsageBreakdown,
+  type UsageDetailsState,
+} from "@/features/usage/usage-details";
+import { libraryKeys } from "@/lib/library/query";
 
 type UsagePayload = {
   period: string;
@@ -47,18 +57,68 @@ const FIXTURE: UsagePayload = {
   },
 };
 
+function isApiMode(): boolean {
+  return process.env.NEXT_PUBLIC_LIBRARY_MODE === "api";
+}
+
+async function readJson<T>(url: string): Promise<T | null> {
+  try {
+    const res = await fetch(url, { credentials: "include" });
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Video titles the browser already holds in the library query cache, by video id.
+ * Nothing is fetched for the usage page: a request whose video is not cached shows no title.
+ */
+function useCachedVideoTitles(): ReadonlyMap<string, string> {
+  const client = useContext(QueryClientContext);
+  return useMemo(() => {
+    const titles = new Map<string, string>();
+    if (!client) return titles;
+    const visit = (value: unknown, depth: number) => {
+      if (!value || typeof value !== "object" || depth > 4) return;
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item, depth + 1);
+        return;
+      }
+      const record = value as Record<string, unknown>;
+      if (typeof record.id === "string" && typeof record.title === "string" && record.title) {
+        titles.set(record.id, record.title);
+      }
+      for (const nested of Object.values(record)) {
+        if (nested && typeof nested === "object") visit(nested, depth + 1);
+      }
+    };
+    for (const [, data] of client.getQueriesData({ queryKey: libraryKeys.all })) visit(data, 0);
+    return titles;
+  }, [client]);
+}
+
 /**
  * Usage dashboard — always labels costs as estimates.
- * Fixture mode by default (no paid API); optional live GET /api/v1/usage via proxy.
+ * Fixture mode by default (no paid API); in API mode it reads GET /api/v1/usage,
+ * /usage/breakdown, and /usage/recent through same-origin proxies.
  */
 export function UsageDashboard() {
   const [data, setData] = useState<UsagePayload>(FIXTURE);
   const [source, setSource] = useState<"fixture" | "api">("fixture");
+  const [detailsState, setDetailsState] = useState<UsageDetailsState>(() =>
+    isApiMode() ? "loading" : "ready",
+  );
+  const [breakdown, setBreakdown] = useState<UsageBreakdown | null>(() =>
+    isApiMode() ? null : emptyBreakdown(FIXTURE.period),
+  );
+  const [recent, setRecent] = useState<RecentRequest[] | null>(() => (isApiMode() ? null : []));
+  const titles = useCachedVideoTitles();
 
   useEffect(() => {
     let cancelled = false;
-    const mode = process.env.NEXT_PUBLIC_LIBRARY_MODE;
-    if (mode !== "api") {
+    if (!isApiMode()) {
       return;
     }
     void (async () => {
@@ -74,6 +134,16 @@ export function UsageDashboard() {
         // Keep fixture on failure — offline-safe.
       }
     })();
+    void (async () => {
+      const [details, latest] = await Promise.all([
+        readJson<UsageBreakdown>("/api/v1/usage/breakdown"),
+        readJson<{ requests: RecentRequest[] }>("/api/v1/usage/recent?limit=20"),
+      ]);
+      if (cancelled) return;
+      setBreakdown(details);
+      setRecent(latest?.requests ?? []);
+      setDetailsState(details ? "ready" : "error");
+    })();
     return () => {
       cancelled = true;
     };
@@ -82,7 +152,7 @@ export function UsageDashboard() {
   const est = data.estimated_cost;
 
   return (
-    <div className="max-w-2xl space-y-6">
+    <div className="max-w-4xl space-y-6">
       <aside
         className="rounded-[var(--radius-panel)] border border-warning/40 bg-surface-muted px-4 py-3 text-sm text-foreground"
         role="note"
@@ -140,6 +210,8 @@ export function UsageDashboard() {
           <dd className="mt-1 text-lg font-semibold">{data.counts.provider_runs}</dd>
         </div>
       </dl>
+
+      <UsageDetails state={detailsState} breakdown={breakdown} recent={recent} titles={titles} />
     </div>
   );
 }

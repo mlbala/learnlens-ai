@@ -18,6 +18,8 @@ dependencies = [
     "google-genai>=1.0",
     "celery[redis]>=5.4",
     "python-multipart>=0.0.12",
+    "opentelemetry-sdk>=1.27",
+    "opentelemetry-exporter-otlp-proto-http>=1.27",
 ]
 
 [project.optional-dependencies]

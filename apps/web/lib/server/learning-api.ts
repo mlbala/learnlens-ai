@@ -132,7 +132,12 @@ function apiUnavailable(): NextResponse {
 }
 
 /** A session the FastAPI API has confirmed with `GET /api/v1/me` for this request. */
-export type LearningSession = { jar: CookieJar; setCookies: string[] };
+/**
+ * One verified web request's API session. `traceparent` (W3C) is set by the usage helper
+ * when the request makes paid calls; every API call on this session then sends it, so the
+ * API's spans and ledger rows for one lesson or question share one trace.
+ */
+export type LearningSession = { jar: CookieJar; setCookies: string[]; traceparent?: string };
 
 async function fetchMe(jar: CookieJar): Promise<number> {
   const response = await fetch(`${getApiBaseUrl()}/api/v1/me`, {
@@ -200,6 +205,7 @@ export async function postAsSession(
       "content-type": "application/json",
       cookie: serializeJar(session.jar),
     };
+    if (session.traceparent) sent.traceparent = session.traceparent;
     const token = csrfToken(session.jar);
     if (token) sent["x-csrf-token"] = token;
     return fetch(`${getApiBaseUrl()}${path}`, {
@@ -249,6 +255,7 @@ export async function proxyLearningApi(
       cookie: serializeJar(jar),
     };
     if (init.body) headers["content-type"] = "application/json";
+    if (init.session?.traceparent) headers.traceparent = init.session.traceparent;
     const token = csrfToken(jar);
     if (token && init.method !== "GET" && init.method !== "HEAD") {
       headers["x-csrf-token"] = token;

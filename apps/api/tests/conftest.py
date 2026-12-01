@@ -63,6 +63,8 @@ def settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
     # Offline default: structured multi-signal scanner (no torch/NeMo download in CI).
     monkeypatch.setenv("AI_GUARDRAILS_BACKEND", "structured")
     monkeypatch.setenv("AI_GUARDRAILS_BLOCK_DIRECT_INJECTION", "true")
+    # Tests never export spans (session 14): OTLP stays off whatever the shell has set.
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
     clear_settings_cache()
     # Fresh high limits per test so suite growth (e.g. tutor) does not trip process limiter.
     configure_auth_rate_limiter(limit=500, window_seconds=60.0)

@@ -14,6 +14,11 @@
  *
  * Both calls use the session `requireLearningSession` verified, and send
  * `INTERNAL_USAGE_TOKEN` in a header only the web server knows. Server-only module.
+ *
+ * Tracing (session 14): each web request gets one W3C `traceparent`, kept on its session
+ * and sent with reserve, settle, and the request's other API calls. The API binds it, so
+ * the web's ledger rows and the API's `gen_ai.call` spans for one lesson or question share
+ * one trace id. The header holds random ids only.
  */
 
 import { NextResponse } from "next/server";
@@ -79,6 +84,26 @@ const API_UNAVAILABLE: UsageRefusal = {
   code: "API_UNAVAILABLE",
   message: "The lesson history service is unavailable.",
 };
+
+function randomHex(bytes: number): string {
+  const values = crypto.getRandomValues(new Uint8Array(bytes));
+  return Array.from(values, (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+/** A new W3C `traceparent`: version 00, random trace and parent ids, sampled. */
+export function newTraceparent(): string {
+  let traceId = randomHex(16);
+  while (/^0+$/.test(traceId)) traceId = randomHex(16);
+  let spanId = randomHex(8);
+  while (/^0+$/.test(spanId)) spanId = randomHex(8);
+  return `00-${traceId}-${spanId}-01`;
+}
+
+/** This request's `traceparent`, created on first use and kept on the session. */
+export function traceparentFor(session: LearningSession): string {
+  if (!session.traceparent) session.traceparent = newTraceparent();
+  return session.traceparent;
+}
 
 /** Worst-case prompt tokens for `text`: one token per four characters, rounded up. */
 export function estimateTokens(text: string): number {
@@ -153,6 +178,7 @@ export async function reserveUsage(session: LearningSession, input: ReserveInput
   try {
     response = await postAsSession(session, "/api/v1/usage/reserve", input, {
       [INTERNAL_USAGE_HEADER]: token,
+      traceparent: traceparentFor(session),
     });
   } catch {
     return { ok: false, ...API_UNAVAILABLE };
@@ -211,7 +237,7 @@ export async function settleUsage(
           session,
           "/api/v1/usage/settle",
           { reservation_id: reservationId, events: events.slice(0, 20) },
-          { [INTERNAL_USAGE_HEADER]: token },
+          { [INTERNAL_USAGE_HEADER]: token, traceparent: traceparentFor(session) },
         );
         if (response.ok) return true;
       } catch {
@@ -236,6 +262,8 @@ export type UsageMeter = {
 };
 
 export function createUsageMeter(session: LearningSession): UsageMeter {
+  // Before the route's first API call, so every call of this request joins one trace.
+  traceparentFor(session);
   let refused: UsageRefusal | null = null;
   return {
     get refused() {

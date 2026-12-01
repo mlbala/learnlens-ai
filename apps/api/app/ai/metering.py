@@ -16,6 +16,13 @@ input, and evidence (or the texts to embed), output tokens are `max_output_token
 A call that could pass a workspace cap writes a `refused_budget` row and raises
 `WorkspaceQuotaExceeded` without calling the adapter. However the call ends, its
 ledger row settles the reservation.
+
+Each metered call runs inside one `gen_ai.call` span (session 14) carrying the
+OpenTelemetry GenAI attributes (`gen_ai.system`, `gen_ai.request.model`,
+`gen_ai.operation.name`, `gen_ai.usage.*_tokens`) and `learnlens.cost_usd`,
+`learnlens.price_status`, `learnlens.attempt`, `learnlens.ledger_id`. A failure
+records its error code. The ledger row stores the span's trace id, so every call of
+one request shares one trace. Spans hold ids, counts, model names, and cost only.
 """
 
 from __future__ import annotations
@@ -44,9 +51,11 @@ from app.core.observability.llm_context import (
     current_llm_context,
     metering_disabled_reason,
 )
+from app.core.observability.tracing import Span, get_trace_id, start_span
 from app.core.settings import Settings
 
 if TYPE_CHECKING:
+    from app.db.models import ProviderRun
     from app.services.usage_ledger import Reservation
 
 logger = logging.getLogger(__name__)
@@ -54,6 +63,7 @@ logger = logging.getLogger(__name__)
 OFFLINE_PROVIDER = "fake"
 EMBED_INDEX = "embed.index"
 EMBED_QUERY = "embed.query"
+GEN_AI_SPAN = "gen_ai.call"
 
 
 def resolve_llm_context(provider: str) -> LlmCallContext | None:
@@ -99,6 +109,50 @@ def _error_code(exc: BaseException) -> str:
     return str(code) if isinstance(code, str) and code else type(exc).__name__
 
 
+def _gen_ai_span(ctx: LlmCallContext, *, provider: str, model: str, operation: str) -> Any:
+    """One `gen_ai.call` span; a child of the request span, else rooted in the ctx's trace."""
+    return start_span(
+        GEN_AI_SPAN,
+        trace_id=ctx.trace_id,
+        **{
+            "gen_ai.system": provider,
+            "gen_ai.request.model": model,
+            "gen_ai.operation.name": operation,
+        },
+    )
+
+
+def _trace_id(ctx: LlmCallContext) -> str | None:
+    """The trace the ledger row joins: the open `gen_ai.call` span's, else the context's."""
+    return get_trace_id() or ctx.trace_id
+
+
+def _describe_call(span: Span | None, run: ProviderRun) -> None:
+    """Counts, cost, and ids of the recorded call. Never prompt or answer text."""
+    if span is None:
+        return
+    if run.token_in is not None:
+        span.set_attribute("gen_ai.usage.input_tokens", int(run.token_in))
+    if run.token_out is not None:
+        span.set_attribute("gen_ai.usage.output_tokens", int(run.token_out))
+    span.set_attribute("learnlens.cost_usd", float(run.cost_estimate_usd or 0.0))
+    span.set_attribute("learnlens.price_status", run.price_status or "")
+    span.set_attribute("learnlens.attempt", int(run.attempt))
+    span.set_attribute("learnlens.ledger_id", str(run.id))
+
+
+def _record_failure(span: Span, code: str) -> None:
+    """The error code only (the span's error status); never the exception's message."""
+    span.record_error(code)
+
+
+def _call_metadata(ctx: LlmCallContext, **extra: Any) -> dict[str, Any]:
+    metadata: dict[str, Any] = {**ctx.metadata, **extra}
+    if ctx.root_operation:
+        metadata["root_operation"] = ctx.root_operation
+    return metadata
+
+
 async def _write_row(
     ctx: LlmCallContext,
     settings: Settings,
@@ -118,6 +172,7 @@ async def _write_row(
     attempt: int,
     metadata: dict[str, Any],
     reservation: Reservation | None = None,
+    span: Span | None = None,
 ) -> uuid.UUID:
     """Insert and commit one row on a fresh session, settling `reservation`.
 
@@ -147,14 +202,17 @@ async def _write_row(
                 attempt=attempt,
                 source="api",
                 request_id=ctx.request_id,
-                trace_id=ctx.trace_id,
+                trace_id=_trace_id(ctx),
                 metadata_json=metadata,
             )
+            # Read before commit: a commit may expire the row's attributes.
+            run_id = run.id
+            _describe_call(span, run)
             await session.commit()
         except BaseException:
             await session.rollback()
             raise
-        return run.id
+        return run_id
 
 
 def text_input_chars(request: ModelRequest) -> int:
@@ -177,6 +235,7 @@ async def _reserve(
     request_hash: str,
     prompt_version: str,
     metadata: dict[str, Any],
+    span: Span | None = None,
 ) -> Reservation:
     """Hold the call's worst case, or write a `refused_budget` row and raise."""
     from app.services.usage import WorkspaceQuotaExceeded
@@ -202,7 +261,7 @@ async def _reserve(
 
     async with ctx.session_factory() as session:
         try:
-            await UsageLedger(session, settings).record_refusal(
+            refusal_id = await UsageLedger(session, settings).record_refusal(
                 workspace_id=ctx.workspace_id,
                 user_id=ctx.user_id,
                 provider=provider,
@@ -212,10 +271,12 @@ async def _reserve(
                 prompt_version=prompt_version,
                 refusal_code=error.code,
                 request_id=ctx.request_id,
-                trace_id=ctx.trace_id,
+                trace_id=_trace_id(ctx),
                 metadata_json=metadata,
             )
             await session.commit()
+            if span is not None:
+                span.set_attribute("learnlens.ledger_id", str(refusal_id))
         except Exception:  # noqa: BLE001 — the refusal itself must still reach the caller
             await session.rollback()
             logger.exception("llm_ledger_refusal_row_not_written")
@@ -230,6 +291,9 @@ async def _settle_interrupted(
     ctx: LlmCallContext, settings: Settings, reservation: Reservation, **fields: Any
 ) -> None:
     """Settle a call that ended without a result or an error (cancellation)."""
+    span = fields.get("span")
+    if span is not None:
+        _record_failure(span, "cancelled")
     try:
         with anyio.CancelScope(shield=True):
             await _write_row(
@@ -305,6 +369,18 @@ class MeteredTextModel:
             return await self._inner.generate_structured(request)
 
         operation = ctx.operation or request.purpose
+        with _gen_ai_span(
+            ctx, provider=self.provider, model=self.model, operation=operation
+        ) as span:
+            try:
+                return await self._metered(ctx, request, operation, span)
+            except Exception as exc:
+                _record_failure(span, _error_code(exc))
+                raise
+
+    async def _metered(
+        self, ctx: LlmCallContext, request: ModelRequest, operation: str, span: Span
+    ) -> ModelResult:
         request_hash = _hash(
             "text",
             self.provider,
@@ -314,7 +390,7 @@ class MeteredTextModel:
             request.instructions,
             request.user_input,
         )
-        metadata: dict[str, Any] = {**ctx.metadata, "purpose": request.purpose}
+        metadata = _call_metadata(ctx, purpose=request.purpose)
         reservation = await _reserve(
             ctx,
             self._settings,
@@ -326,6 +402,7 @@ class MeteredTextModel:
             request_hash=request_hash,
             prompt_version=request.prompt_version,
             metadata=metadata,
+            span=span,
         )
         started = time.perf_counter()
         settled = False
@@ -347,6 +424,7 @@ class MeteredTextModel:
                     latency_ms=_elapsed_ms(started),
                     metadata=metadata,
                     reservation=reservation,
+                    span=span,
                 )
                 _attach_ledger_id(exc, failed_id)
                 raise
@@ -371,6 +449,7 @@ class MeteredTextModel:
                 attempt=usage.attempts,
                 metadata=metadata,
                 reservation=reservation,
+                span=span,
             )
             return dataclasses.replace(
                 result, usage=dataclasses.replace(usage, ledger_id=ledger_id)
@@ -388,6 +467,7 @@ class MeteredTextModel:
                     prompt_version=request.prompt_version,
                     latency_ms=_elapsed_ms(started),
                     metadata={**metadata, "error_code": "cancelled"},
+                    span=span,
                 )
 
     async def health(self) -> dict[str, str]:
@@ -436,12 +516,25 @@ class MeteredEmbeddingModel:
             return await self._inner.embed_documents_with_usage(texts)
 
         operation = ctx.operation or fallback_operation
+        with _gen_ai_span(
+            ctx, provider=self.provider, model=self.model, operation=operation
+        ) as span:
+            try:
+                return await self._embed(ctx, texts, fallback_operation, operation, span)
+            except Exception as exc:
+                _record_failure(span, _error_code(exc))
+                raise
+
+    async def _embed(
+        self,
+        ctx: LlmCallContext,
+        texts: list[str],
+        fallback_operation: str,
+        operation: str,
+        span: Span,
+    ) -> EmbeddingResult:
         request_hash = _hash("embed", self.provider, self.model, self.profile_id, *texts)
-        metadata: dict[str, Any] = {
-            **ctx.metadata,
-            "embed_kind": fallback_operation,
-            "input_count": len(texts),
-        }
+        metadata = _call_metadata(ctx, embed_kind=fallback_operation, input_count=len(texts))
         reservation = await _reserve(
             ctx,
             self._settings,
@@ -453,6 +546,7 @@ class MeteredEmbeddingModel:
             request_hash=request_hash,
             prompt_version="",
             metadata=metadata,
+            span=span,
         )
         started = time.perf_counter()
         settled = False
@@ -474,6 +568,7 @@ class MeteredEmbeddingModel:
                     latency_ms=_elapsed_ms(started),
                     metadata=metadata,
                     reservation=reservation,
+                    span=span,
                 )
                 _attach_ledger_id(exc, failed_id)
                 raise
@@ -498,6 +593,7 @@ class MeteredEmbeddingModel:
                 attempt=usage.attempts,
                 metadata=metadata,
                 reservation=reservation,
+                span=span,
             )
             return result
         finally:
@@ -513,6 +609,7 @@ class MeteredEmbeddingModel:
                     prompt_version="",
                     latency_ms=_elapsed_ms(started),
                     metadata={**metadata, "error_code": "cancelled"},
+                    span=span,
                 )
 
     async def health(self) -> dict[str, str]:

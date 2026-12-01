@@ -27,6 +27,7 @@ from app.core.api_abuse import ApiAbuseMiddleware
 from app.core.errors import http_exception_handler, quota_exceeded_handler
 from app.core.observability import configure_circuit_breaker, configure_structured_logging
 from app.core.observability.db_stats import install_db_stats
+from app.core.observability.otlp import configure_otlp_export, shutdown_otlp_export
 from app.core.policies.ai_guardrails import configure_ai_guardrails
 from app.core.policies.audit_policy import configure_audit_policy
 from app.core.policies.usage_policy import configure_usage_policy
@@ -61,6 +62,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         recovery_timeout_seconds=settings.circuit_recovery_timeout_seconds,
     )
     configure_audit_policy()
+    # Off unless OTEL_EXPORTER_OTLP_ENDPOINT is set; then spans are also sent over OTLP.
+    otlp = configure_otlp_export(
+        settings.otel_exporter_otlp_endpoint,
+        headers=settings.otel_exporter_otlp_headers.get_secret_value(),
+        service_name=settings.otel_service_name,
+    )
     configure_ai_guardrails(
         backend=settings.ai_guardrails_backend,
         nemo_config_path=settings.ai_guardrails_nemo_config,
@@ -80,6 +87,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        if otlp is not None:
+            shutdown_otlp_export()
         if engine is not None:
             await engine.dispose()
 

@@ -2,6 +2,10 @@
 
 `GET /api/v1/usage` — workspace usage dashboard (estimates clearly labeled).
 
+`GET /api/v1/usage/breakdown?period=YYYY-MM` and `GET /api/v1/usage/recent?limit=20`
+(session 14) — the month's ledger by day, operation, model, and source, and the latest
+requests with their cost. SQL aggregates over the caller's workspace only.
+
 `POST /api/v1/usage/reserve` and `POST /api/v1/usage/settle` (session 13) — the Next.js
 server calls Gemini and Tavily directly. Before each paid call it reserves the call's worst
 case against the workspace budget, and after it settles with one event per attempt. Both
@@ -23,6 +27,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CsrfAuth, CurrentAuth, DbSession, SettingsDep, get_db
 from app.api.v1.schemas import (
+    UsageBreakdownResponse,
+    UsageRecentResponse,
     UsageResponse,
     WebUsageEvent,
     WebUsageReserveRequest,
@@ -34,6 +40,7 @@ from app.core.errors import error_body, raise_api_error
 from app.core.observability.metrics import get_worker_metrics
 from app.core.settings import Settings, get_settings
 from app.services.usage import UsageService, WorkspaceQuotaExceeded
+from app.services.usage_breakdown import RECENT_MAX, InvalidPeriod, UsageBreakdownService
 from app.services.usage_ledger import UsageLedger
 
 logger = logging.getLogger(__name__)
@@ -61,6 +68,44 @@ async def get_usage(
     body["request_id"] = getattr(request.state, "request_id", None)
     body["worker_metrics"] = get_worker_metrics().snapshot()
     return UsageResponse.model_validate(body)
+
+
+@router.get("/usage/breakdown", response_model=UsageBreakdownResponse)
+async def get_usage_breakdown(
+    request: Request,
+    ctx: CurrentAuth,
+    db: DbSession,
+    period: Annotated[
+        str | None,
+        Query(description="Usage period YYYY-MM (defaults to current UTC month)"),
+    ] = None,
+) -> UsageBreakdownResponse:
+    """Cost and tokens by day, operation, model, and source for the caller's workspace."""
+    try:
+        body = await UsageBreakdownService(db).breakdown(ctx.workspace.id, period)
+    except InvalidPeriod:
+        raise_api_error(
+            422,
+            code="INVALID_PERIOD",
+            message="Period must be YYYY-MM.",
+            request_id=getattr(request.state, "request_id", None),
+        )
+    body["request_id"] = getattr(request.state, "request_id", None)
+    return UsageBreakdownResponse.model_validate(body)
+
+
+@router.get("/usage/recent", response_model=UsageRecentResponse)
+async def get_recent_usage(
+    request: Request,
+    ctx: CurrentAuth,
+    db: DbSession,
+    limit: Annotated[int, Query(ge=1, le=RECENT_MAX)] = 20,
+) -> UsageRecentResponse:
+    """The caller's workspace's latest requests and what each cost (estimates)."""
+    requests = await UsageBreakdownService(db).recent(ctx.workspace.id, limit=limit)
+    return UsageRecentResponse.model_validate(
+        {"requests": requests, "request_id": getattr(request.state, "request_id", None)}
+    )
 
 
 def require_internal_caller(request: Request, settings: SettingsDep) -> None:

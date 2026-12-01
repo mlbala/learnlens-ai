@@ -79,6 +79,80 @@ class UsageResponse(BaseModel):
     worker_metrics: dict[str, Any] = Field(default_factory=dict)
 
 
+class UsageCallTotalsOut(BaseModel):
+    calls: int
+    tokens_in: int
+    tokens_out: int
+    cost_usd: float
+
+
+class UsageDayOut(BaseModel):
+    date: str
+    cost_usd: float
+    tokens: int
+
+
+class UsageOperationOut(UsageCallTotalsOut):
+    operation: str
+
+
+class UsageModelOut(UsageCallTotalsOut):
+    provider: str
+    model: str
+
+
+class UsageSourceOut(UsageCallTotalsOut):
+    source: str
+
+
+class UsagePriceGapOut(BaseModel):
+    provider: str
+    model: str
+    calls: int
+
+
+class UsageBreakdownResponse(BaseModel):
+    """One month of ledger rows, aggregated. Costs are list-price estimates."""
+
+    period: str
+    totals: UsageCallTotalsOut
+    by_day: list[UsageDayOut]
+    by_operation: list[UsageOperationOut]
+    by_model: list[UsageModelOut]
+    by_source: list[UsageSourceOut]
+    unpriced_models: list[UsagePriceGapOut]
+    fallback_models: list[UsagePriceGapOut]
+    refused_calls: int
+    failed_calls: int
+    is_estimate: bool = True
+    estimate_version: str
+    disclaimer: str
+    request_id: str | None = None
+
+
+class UsageRecentRequestOut(BaseModel):
+    """One request (a lesson, a question...) from its ledger rows. Ids and counts only."""
+
+    request_id: str
+    operation: str
+    video_id: str | None = None
+    thread_id: str | None = None
+    started_at: datetime
+    calls: int
+    failed_calls: int
+    refused_calls: int
+    total_tokens: int
+    total_cost_usd: float
+    slowest_operation: str | None = None
+    slowest_latency_ms: int | None = None
+
+
+class UsageRecentResponse(BaseModel):
+    requests: list[UsageRecentRequestOut]
+    is_estimate: bool = True
+    request_id: str | None = None
+
+
 class AuthOkResponse(BaseModel):
     user: UserOut
     workspace: WorkspaceOut
