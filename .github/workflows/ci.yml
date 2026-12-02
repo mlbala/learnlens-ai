@@ -39,6 +39,11 @@ jobs:
           uv run ruff check apps/api tests
           uv run --project apps/api ruff check apps/api
 
+      - name: Price file check (warning only)
+        run: |
+          uv run --project apps/api python -m app.ops.check_prices || \
+            echo "::warning::check-prices: stale or missing model prices — run make check-prices"
+
       - name: Typecheck (Python compileall + web tsc)
         run: |
           uv run --project apps/api python -m compileall -q apps/api/app

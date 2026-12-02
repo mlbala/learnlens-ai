@@ -74,6 +74,104 @@ No paid tracing service is required. Targets that accept OTLP HTTP:
 - No automatic paid API calls on startup or in background jobs unless configured.
 - Document expected embedding and chat costs before enabling live providers.
 
+## Cost tracking (session 15)
+
+### Where the ledger lives
+
+Every backend and web model or paid-API call writes one row to `provider_runs` in Neon
+(counts, ids, model, status, `cost_estimate_usd`, `price_status`, `request_id`,
+`trace_id`, `source` = `api` or `web`). Monthly per-workspace totals live in
+`usage_limits`. Rows never hold prompt, answer, transcript, or search text. The cost is an
+estimate from list prices, not the invoice. Reading it needs the ledger migration
+(`20261130_0014`) or later. A database behind that makes both tools below stop with
+"provider_runs is missing ledger columns": run `make migrate` against it first.
+
+### Updating prices
+
+1. Open the vendor's official pricing page and copy the per-million-token (or per-request)
+   list price into `apps/api/app/core/observability/model_prices.json`. Set `source_url`
+   to that page and `verified_on` to today. Never guess a number: leave a model out if you
+   cannot read its page.
+2. Bump the file's `version` (the date of the change). New ledger rows record it as
+   `price_version`; old rows keep the version they were priced with.
+3. Run `make check-prices`. It fails when any entry's `verified_on` is more than 90 days old,
+   or when a model in the chat or embed allowlists (environment and `.env.example`) or the
+   web lesson chain (`apps/web/lib/lesson/gemini-models.ts`) has no entry. CI runs it as a
+   warning, so re-verify prices at least once a quarter.
+
+### Reconciling with the bills
+
+Download last month's usage export from each provider into `artifacts/billing/<YYYY-MM>/`
+(gitignored, never commit a bill):
+
+| Provider | Where | What to export |
+|----------|-------|----------------|
+| OpenAI | platform.openai.com → Usage | Cost tab, group by line item, all projects, CSV |
+| Google (Gemini) | Cloud console → Billing → Reports | Filter service "Generative Language API", group by SKU, daily, CSV download |
+| DeepSeek | platform.deepseek.com → Usage | Export the month's usage (USD) |
+| Tavily | app.tavily.com → Usage | Usage / credits CSV for the month |
+
+Only view and download; billing settings, limits, and keys are out of scope. Then run:
+
+```bash
+make reconcile-costs PERIOD=2026-11 FILES="artifacts/billing/2026-11/*.csv"
+```
+
+The tool recognises each file by its header row: Google `Service description`,
+`SKU description`, a usage date, and `Cost`; OpenAI `line_item` and `amount_value` (or
+`cost`); DeepSeek `Model`, `Cost`, and cache-hit token columns; Tavily `Credits`. Headers
+are matched case-insensitively with punctuation ignored. A file it does not recognise fails
+with the columns each layout expects. If a vendor renames a column, add the new name to the
+layout's aliases in `apps/api/app/ops/reconcile_costs.py`. Exports in a currency other than
+USD are refused. The Tavily usage export counts credits only, so its billed cost is the
+credits times the price file's per-credit rate.
+
+The tool sums the ledger over all workspaces by UTC day, provider, and model (dated snapshot
+suffixes such as `-2024-07-18` are dropped on both sides), prints a table, and writes the
+same data to `artifacts/reconcile/<YYYY-MM>.json`. Providers with no export in `FILES` are
+listed as "not reconciled".
+
+### Reading drift
+
+- `diff_usd` is ledger minus billed: positive means the ledger estimated high, negative
+  means the bill is higher than the ledger.
+- `drift` flags a row more than 10% **and** more than USD 0.50 off. Small rows can be far off
+  in percent without being flagged. Look at the provider `TOTAL` lines first.
+- Day-level noise near midnight is normal: OpenAI exports in UTC, but Google billing reports
+  use Pacific time. Compare the totals before chasing a single day.
+- A persistently negative diff means calls the ledger missed (an unmetered path, a failed
+  settle), or a price in the file that is too low. A persistently positive diff usually
+  means free-tier usage, discounts, batch or off-peak rates, or cached-input pricing the
+  file does not model (DeepSeek's file entries use peak-hour rates).
+- A row with a billed cost and `ledger_usd` 0 is a model the app called without writing
+  ledger rows, or one whose rows are all `unpriced`.
+
+### When a model shows as `unpriced`
+
+`unpriced` means the provider has no entry in the price file, so the ledger has token counts
+but a null cost, and budgets check that call's tokens only (no spend cap). In the
+reconcile table, `unpriced` marks a billed model with no price entry. To fix it, add the
+model's list price to `model_prices.json` (see "Updating prices"), bump `version`, and run
+`make check-prices`. Rows already written stay unpriced. Their tokens are in the ledger, and
+their billed cost is in the export. As of session 15, every Gemini model is unpriced: the
+Gemini pricing page could not be fetched when the file was created.
+
+### Live check
+
+`ALLOW_PAID_SMOKE=1 make cost-smoke` spends real money: one summary, one embedding index of
+a two-chunk fixture transcript, one lesson-chat question with web search, one `gemini-ask`
+with web search, and one web lesson build (`VIDEO_URL`, else the shortest video in the
+workspace). Before running it:
+
+- point `DATABASE_URL` and `NEON_BRANCH` at a Neon **dev** branch migrated to head, for this
+  command and for both servers (it refuses `production`/`main`);
+- start the API (`make dev`) and the web dev server with real keys and `INTERNAL_USAGE_TOKEN`.
+
+It prints the new ledger rows by `request_id` with operation, tokens, and cost, and fails if
+an expected operation wrote no row. `COST_SMOKE_CAP_USD` (default 0.50) stops it once an
+upper bound of the running cost passes the cap. The bound prices unpriced tokens at the
+file's most expensive rates.
+
 ## Deployment notes
 
 - No local database volumes in any environment.

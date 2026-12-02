@@ -8,7 +8,7 @@ UV ?= uv
 PYTHON_VERSION ?= 3.12
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 
-.PHONY: help sync format lint typecheck test test-integration guardrails guardrails-harness eval eval-rag smoke smoke-e2e provider-smoke licenses dev migrate down clean check-tools docker-build docker-up docker-prod-config audit
+.PHONY: help sync format lint typecheck test test-integration guardrails guardrails-harness eval eval-rag smoke smoke-e2e provider-smoke cost-smoke check-prices reconcile-costs licenses dev migrate down clean check-tools docker-build docker-up docker-prod-config audit
 
 help: ## Show available targets
 	@echo "LearnLens AI — make targets"
@@ -95,6 +95,24 @@ provider-smoke: ## Opt-in live provider smoke — REFUSES unless ALLOW_PAID_SMOK
 	  exit 2; \
 	fi
 	@echo "provider-smoke: not automated in phase 16 — run a single manual live call with operator keys"
+
+cost-smoke: ## Live ledger check, one small call per paid path — REFUSES unless ALLOW_PAID_SMOKE=1
+	@if [ "$${ALLOW_PAID_SMOKE:-}" != "1" ]; then \
+	  echo "cost-smoke: blocked (set ALLOW_PAID_SMOKE=1 explicitly; incurs cost)"; \
+	  exit 2; \
+	fi
+	@$(UV) run --project apps/api python -m app.ops.cost_smoke
+
+check-prices: sync ## Fail on price entries older than 90 days or models with no price
+	@$(UV) run --project apps/api python -m app.ops.check_prices
+
+reconcile-costs: sync ## Ledger vs billing exports (offline): FILES="a.csv b.csv" PERIOD=YYYY-MM
+	@if [ -z "$(PERIOD)" ] || [ -z "$(FILES)" ]; then \
+	  echo 'usage: make reconcile-costs FILES="export1.csv export2.csv" PERIOD=YYYY-MM'; \
+	  exit 2; \
+	fi
+	@$(UV) run --project apps/api python -m app.ops.reconcile_costs \
+		--period "$(PERIOD)" --out "$(ROOT)/artifacts/reconcile" $(FILES)
 
 licenses: sync ## Refresh offline dependency license inventory
 	@$(UV) run --project apps/api python scripts/license_inventory.py

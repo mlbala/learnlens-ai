@@ -1,0 +1,3 @@
+# FIXTURE: synthetic test data, not a real DeepSeek bill.
+Date,Model,Requests,Input tokens (cache hit),Input tokens (cache miss),Output tokens,Cost,Currency
+2026-11-05,deepseek-flash,10,1000,100000,20000,0.0540,USD
