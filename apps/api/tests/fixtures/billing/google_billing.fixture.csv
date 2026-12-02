@@ -1,0 +1,5 @@
+# FIXTURE: synthetic test data, not a real Google Cloud bill.
+Billing account name,Project name,Service description,Service ID,SKU description,SKU ID,Usage start date,Usage amount,Usage unit,Cost ($),Subtotal ($)
+Fixture account,fixture-project,Generative Language API,FIXT-0000-0001,Gemini 3.5 Flash Lite input token count,FIXT-SKU-0001,2026-11-03,2000000,count,0.20,0.20
+Fixture account,fixture-project,Generative Language API,FIXT-0000-0001,Gemini 3.5 Flash Lite output token count,FIXT-SKU-0002,2026-11-03,500000,count,0.20,0.20
+Fixture account,fixture-project,Cloud Storage,FIXT-0000-0002,Standard Storage US,FIXT-SKU-0003,2026-11-03,1,gibibyte month,0.02,0.02

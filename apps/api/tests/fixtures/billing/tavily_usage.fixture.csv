@@ -1,0 +1,3 @@
+# FIXTURE: synthetic test data, not a real Tavily bill.
+Date,Search depth,Requests,Credits
+2026-11-03,basic,125,125

@@ -1,0 +1,5 @@
+# FIXTURE: synthetic test data, not a real OpenAI bill.
+start_time_iso,end_time_iso,project_id,line_item,amount_value,amount_currency
+2026-11-03T00:00:00Z,2026-11-04T00:00:00Z,proj_fixture,"gpt-4o-mini-2024-07-18, input",1.20,usd
+2026-11-03T00:00:00Z,2026-11-04T00:00:00Z,proj_fixture,"gpt-4o-mini-2024-07-18, output",3.80,usd
+2026-11-04T00:00:00Z,2026-11-05T00:00:00Z,proj_fixture,text-embedding-3-small,0.40,usd
